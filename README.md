@@ -1,0 +1,125 @@
+# TMJitter
+
+给 [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) 增加**网络延迟折线图**与**延迟 / 抖动 / 丢包**显示。
+纯 Win32 API 实现，无 MFC / STL 依赖，单文件源码，可由 zig（或任意 MinGW-w64 工具链）编译为 x64 无控制台程序。
+
+![运行效果](docs/p_hover.png)
+
+> 上图：左侧为 10 Hz ICMP 延迟折线（<40 ms 绿 / 40–90 ms 黄 / >90 ms 红），右侧浅蓝块为「最大 RTT」与「当前延迟」；
+> 鼠标悬停在皮肤任意位置时，TrafficMonitor 自带的信息弹窗依然会浮在上述内容之上。
+
+---
+
+## 1. 组成
+
+| 文件 | 作用 |
+| --- | --- |
+| `bin/TMJitter.dll` | TrafficMonitor 插件。向皮肤提供 `TMPING`（延迟）、`TMJITTER`（抖动）、`TMLOSS`（丢包率）三个可映射项目 |
+| `bin/TMGraph.exe` | 叠加层窗口。10 Hz ICMP 采样 + 绘制折线与数字，贴靠在皮肤左侧，鼠标穿透 |
+| `skin/` | 双层皮肤 `皮肤11-抖动`：200×82 逻辑单位，上层留给折线图，下层保留网速 / CPU / 内存 |
+| `bin/TMTest.exe` | 离线自检：加载 DLL、模拟主程序调用、打印各项目数值 |
+| `scripts/` | 部署与重启脚本（需管理员权限） |
+| `tools/` | 调试期用的窗口 / 像素探针脚本（Python，可选） |
+| `docs/` | 效果截图与开发过程记录 |
+
+## 2. 原理
+
+TrafficMonitor 的皮肤（`skin.xml`）只能按布局贴文本项，**不能画线、不能给数字单独着色**。因此折线图必须由独立窗口重绘：
+
+1. `TMGraph.exe` 每 100 ms（10 次/秒）向目标地址发一次 ICMP，记录 RTT；
+2. 采样写入共享内存 `Local\TMGraphPing`，插件 `TMJitter.dll` 读取同一份数据，
+   对外提供延迟 / 抖动 / 丢包三个显示项目——**两个进程不会各自 ping 一份**；
+3. `TMGraph.exe` 创建一个置顶、无激活、鼠标穿透的层窗口，按 `TrafficMonitor 窗口高度 / 41 逻辑单位`
+   算出缩放，贴到皮肤左缘外侧并等高等宽绘制。
+
+z 序要求：**TrafficMonitor 悬停弹窗 > 叠加层 > 皮肤窗口**。叠加层用
+`SetWindowPos` 把自己插到「皮肤窗口的前一个兄弟窗口」下方；若 TM 弹窗已出现，则以其为锚点。
+跨进程调序偶尔会被系统拒绝，此时退回到 `HWND_TOPMOST`（日志中出现 `z fallback: topmost` 属预期行为，
+不影响显示，只影响极少数情况下与弹窗的遮挡关系）。
+
+## 3. 编译
+
+```powershell
+# 依赖 zig：pip install ziglang
+powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
+```
+
+产物输出到 `bin\`。脚本会依次编译 `TMGraph.exe`、`TMJitter.dll`、`TMTest.exe`。
+若已把 `zig.exe` 放进 PATH，也可直接手写命令：
+
+```bat
+zig c++ -target x86_64-windows-gnu -O2 -mwindows -o bin\TMGraph.exe  src\TMGraph.cpp  -lws2_32 -luser32 -lgdi32
+zig c++ -target x86_64-windows-gnu -shared -O2 -fno-exceptions -fno-rtti -o bin\TMJitter.dll src\TMJitter.cpp -lws2_32 -luser32
+zig c++ -target x86_64-windows-gnu -O2 -o bin\TMTest.exe src\TMTest.cpp -luser32
+```
+
+自检：
+
+```powershell
+bin\TMTest.exe bin\TMJitter.dll config
+```
+
+## 4. 安装（以便携版 `D:\TrafficMonitor_V1.86_x64\TrafficMonitor` 为例）
+
+```
+TrafficMonitor\
+├─ TMGraph.exe                  ← bin\TMGraph.exe
+├─ TMGraph.ini                  ← config\TMGraph.ini
+├─ plugins\TMJitter.dll         ← bin\TMJitter.dll
+├─ plugins\TMJitter.ini         ← config\TMJitter.ini
+└─ skins\皮肤11-抖动\            ← skin\ 下三个文件
+```
+
+1. 复制上述文件；
+2. 双击 `scripts\应用抖动皮肤.bat`（会请求管理员权限）——切皮肤、写登录自启项、重启 TrafficMonitor 并拉起折线图；
+3. 只更新折线图代码时，双击 `scripts\重启折线图.bat`（不动 TrafficMonitor，仅替换并重启 `TMGraph.exe`）。
+
+> **必须与 TrafficMonitor 同权限运行。** ICMP 原始套接字需要管理员权限，且不同权限级进程之间的 z 序调整会被 UIPI 拦截。
+> 本机 TrafficMonitor 由计划任务以最高权限启动，所以部署脚本会自行提权。
+
+## 5. 配置
+
+`config/TMGraph.ini`
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `host` | `223.5.5.5` | 探测目标（建议用本地 DNS 或网关，避免跨运营商抖动） |
+| `interval_ms` | `100` | 采样间隔，10 Hz |
+| `timeout_ms` | `1000` | ICMP 超时，超时按 `max_ms` 计入 |
+| `width_units` | `200` | 叠加层宽度，单位为皮肤的布局单位 |
+| `px_per_sample` | `2` | 每个采样点在背景图上的像素宽度 |
+| `max_ms` | `1000` | 纵轴上限 |
+| `th_low_ms` | `40` | 绿色阈值（≤ 该值为绿） |
+| `th_high_ms` | `90` | 黄色阈值（> 该值为红） |
+| `scale` | `hybrid` | 纵轴刻度：`linear` 线性 / `sqrt` 平方根 / `log` 对数 / `hybrid` 混合（默认） |
+
+`hybrid` 刻度把 0–90 ms 映射到下方 40% 的高度（线性），90–1000 ms 映射到上方 60%（对数）。
+这样正常网络抖动（几十毫秒）不会被压成一条平线，而超时 / 上千毫秒又不会把图整体压扁。
+
+`config/TMJitter.ini` 只对插件自身的显示项目生效：`host`、`interval_ms`、`timeout_ms`。
+插件同样读 `TMGraph.ini` 的共享内存数据，两者 host 保持一致即可。
+
+## 6. 表现细节
+
+- **阈值着色**：延迟数字与折线同一套阈值，<40 ms 绿、40–90 ms 黄、>90 ms 红；
+- **刻度参考线**：40 / 90 ms 两条横向参考线，颜色对应阈值；
+- **鼠标穿透**：`WS_EX_LAYERED | WS_EX_TRANSPARENT` + `SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA)`，
+  缺一不可，否则会挡住皮肤上的悬停提示；
+- **DPI**：按 TrafficMonitor 窗口的实际高度换算，150% 缩放下不错位；
+- **自适应**：TM 窗口消失 30 秒且进程确实退出后才自退，切换皮肤 / 重启 TM 不会误退。
+
+## 7. 已知限制
+
+- 仅 Windows x64，仅针对 TrafficMonitor 1.86 的插件接口与皮肤格式；
+- 皮肤宽度改动后需同步调整 `width_units` 与 `skin/skin.xml` 的 `<jitter>` 布局；
+- `z fallback: topmost` 时，极少数情形下（TM 弹窗已存在且系统拒绝跨进程调序）叠加层会盖住弹窗一瞬；
+- 探针脚本 `tools/*.py` 依赖 `pywin32` / `Pillow`，仅供调试。
+
+## 8. 开发记录
+
+见 [`docs/HISTORY.md`](docs/HISTORY.md)，记录了从 41 px 单层皮肤到 82 px 双层皮肤、混合刻度、z 序与穿透问题的完整排查过程。
+
+## 9. 许可
+
+GPL-3.0。本项目包含 TrafficMonitor 的插件接口头文件 `src/include/PluginInterface.h`（Copyright © Zhong Yang，GPL-3.0），
+故整体以 GPL-3.0 发布，详见 [`LICENSE`](LICENSE)。

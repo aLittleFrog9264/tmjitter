@@ -1,0 +1,1158 @@
+// TMGraph.cpp —— TrafficMonitor 延迟折线图叠加窗
+// 纯 Win32 API 实现，可被 zig c++ / MinGW-w64 编译为 x64 无控制台程序
+// 编译：在仓库根目录运行 build.ps1；等价命令
+//   zig c++ -target x86_64-windows-gnu -O2 -Wl,--subsystem,windows -o bin/TMGraph.exe src/TMGraph.cpp -lws2_32 -luser32 -lgdi32
+//
+// 行为：
+//   1. 以 100ms（10 次/秒）向目标地址发 ICMP，记录 RTT；
+//   2. 在 TrafficMonitor 皮肤窗口左侧贴边显示折线图，按延迟阈值着色
+//      < 40ms 绿、40~90ms 黄、> 90ms 红；
+//   3. 把采样写入共享内存 Local\TMGraphPing，供 TMJitter.dll 复用同一份数据。
+
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <windows.h>
+#include <ws2tcpip.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <math.h>
+#include "TMPingShared.h"
+
+// ---------------------------------------------------------------------------
+// ICMP 结构（手工声明，避免 iphlpapi.h 依赖）
+// ---------------------------------------------------------------------------
+typedef struct tagIP_OPTION_INFORMATION_T
+{
+    unsigned char Ttl;
+    unsigned char Tos;
+    unsigned char Flags;
+    unsigned char OptionsSize;
+    unsigned char* OptionsData;
+} IP_OPTION_INFORMATION_T;
+
+typedef struct tagICMP_ECHO_REPLY_T
+{
+    unsigned long Address;
+    unsigned long Status;
+    unsigned long RoundTripTime;
+    unsigned short DataSize;
+    unsigned short Reserved;
+    void* Data;
+    IP_OPTION_INFORMATION_T Options;
+} ICMP_ECHO_REPLY_T;
+
+typedef HANDLE(WINAPI* PFN_IcmpCreateFile)(void);
+typedef DWORD(WINAPI* PFN_IcmpSendEcho)(HANDLE, unsigned long, void*, WORD, IP_OPTION_INFORMATION_T*, void*, DWORD, DWORD);
+typedef BOOL(WINAPI* PFN_IcmpCloseHandle)(HANDLE);
+
+static PFN_IcmpCreateFile  pIcmpCreateFile = nullptr;
+static PFN_IcmpSendEcho    pIcmpSendEcho = nullptr;
+static PFN_IcmpCloseHandle pIcmpCloseHandle = nullptr;
+
+// ---------------------------------------------------------------------------
+// 全局状态
+// ---------------------------------------------------------------------------
+#define SKIN_LAYOUT_HEIGHT  41      // 皮肤 layout_l 的高度（布局单位）
+
+static CRITICAL_SECTION    g_cs;
+static TMPingSample        g_ring[TMPING_MAX_SAMPLES];
+static volatile LONG       g_head = 0;
+static volatile LONG       g_total = 0;
+
+static TMPingShared*       g_shm = nullptr;
+static HANDLE              g_hMap = nullptr;
+
+static wchar_t             g_iniPath[MAX_PATH] = L"";
+static wchar_t             g_logPath[MAX_PATH] = L"";
+static wchar_t             g_host[128] = L"223.5.5.5";
+static int                 g_intervalMs = 100;
+static int                 g_timeoutMs = 1000;
+static int                 g_widthUnits = 200;      // 折线区宽度（布局单位）
+static int                 g_pxPerSample = 2;       // 每个采样占多少布局单位
+static int                 g_maxMs = 1000;          // 纵轴上限（超时也按此值展示）
+static int                 g_thLow = 40;
+static int                 g_thHigh = 90;
+static int                 g_scale = 3;            // 0=线性 1=平方根 2=对数 3=混合（默认；0 在左下角，低延迟贴底）
+
+static HWND                g_hwnd = nullptr;      // 上层：折线 + 「最大」
+static HWND                g_hwndCell = nullptr;  // 下层：接管的「延迟」块
+static HDC                 g_memDC = nullptr;
+static HBITMAP             g_memBmp = nullptr;
+static int                 g_bufW = 0, g_bufH = 0;
+static HDC                 g_memDC2 = nullptr;
+static HBITMAP             g_memBmp2 = nullptr;
+static int                 g_buf2W = 0, g_buf2H = 0;
+static volatile LONG       g_stop = 0;
+
+static HWND                g_tmWnd = nullptr;
+static DWORD               g_tmPid = 0;
+static int                 g_missCount = 0;
+static bool                g_loggedDock = false;
+static int                 g_viewMax = -1;          // 折线可见窗内的最大延迟
+
+// ---------------------------------------------------------------------------
+// 配置
+// ---------------------------------------------------------------------------
+static void GetExeDir(wchar_t* buf, int cch)
+{
+    GetModuleFileNameW(nullptr, buf, cch);
+    wchar_t* p = wcsrchr(buf, L'\\');
+    if (p) *p = L'\0';
+}
+
+static void LoadConfig()
+{
+    wchar_t dir[MAX_PATH];
+    GetExeDir(dir, MAX_PATH);
+    wsprintfW(g_iniPath, L"%s\\TMGraph.ini", dir);
+
+    GetPrivateProfileStringW(L"config", L"host", L"223.5.5.5", g_host, 128, g_iniPath);
+    g_intervalMs  = (int)GetPrivateProfileIntW(L"config", L"interval_ms",    100, g_iniPath);
+    g_timeoutMs   = (int)GetPrivateProfileIntW(L"config", L"timeout_ms",    1000, g_iniPath);
+    g_widthUnits  = (int)GetPrivateProfileIntW(L"config", L"width_units",    200, g_iniPath);
+    g_pxPerSample = (int)GetPrivateProfileIntW(L"config", L"px_per_sample",    2, g_iniPath);
+    g_maxMs       = (int)GetPrivateProfileIntW(L"config", L"max_ms",        1000, g_iniPath);
+    g_thLow       = (int)GetPrivateProfileIntW(L"config", L"th_low_ms",       40, g_iniPath);
+    g_thHigh      = (int)GetPrivateProfileIntW(L"config", L"th_high_ms",      90, g_iniPath);
+
+    wchar_t scaleStr[16] = L"hybrid";
+    GetPrivateProfileStringW(L"config", L"scale", L"hybrid", scaleStr, 16, g_iniPath);
+    if (lstrcmpiW(scaleStr, L"linear") == 0)      g_scale = 0;
+    else if (lstrcmpiW(scaleStr, L"sqrt") == 0)   g_scale = 1;
+    else if (lstrcmpiW(scaleStr, L"log") == 0)    g_scale = 2;
+    else                                          g_scale = 3;   // hybrid（默认）
+
+    if (g_intervalMs < 100)  g_intervalMs = 100;      // 最快 10 次/秒
+    if (g_intervalMs > 2000) g_intervalMs = 2000;
+    if (g_timeoutMs < 200)   g_timeoutMs = 200;
+    if (g_timeoutMs > 3000)  g_timeoutMs = 3000;
+    if (g_widthUnits < 60)   g_widthUnits = 60;
+    if (g_widthUnits > 600)  g_widthUnits = 600;
+    if (g_pxPerSample < 1)   g_pxPerSample = 1;
+    if (g_pxPerSample > 8)   g_pxPerSample = 8;
+    if (g_maxMs < 40)        g_maxMs = 40;
+    if (g_maxMs > 3000)      g_maxMs = 3000;
+    if (g_thHigh >= g_maxMs) g_thHigh = g_maxMs - 10;
+
+    wchar_t exist[8];
+    GetPrivateProfileStringW(L"config", L"host", L"", exist, 8, g_iniPath);
+    if (exist[0] == L'\0')
+    {
+        WritePrivateProfileStringW(L"config", L"host", g_host, g_iniPath);
+        wchar_t tmp[16];
+        wsprintfW(tmp, L"%d", g_intervalMs);  WritePrivateProfileStringW(L"config", L"interval_ms",  tmp, g_iniPath);
+        wsprintfW(tmp, L"%d", g_timeoutMs);   WritePrivateProfileStringW(L"config", L"timeout_ms",   tmp, g_iniPath);
+        wsprintfW(tmp, L"%d", g_widthUnits);  WritePrivateProfileStringW(L"config", L"width_units",  tmp, g_iniPath);
+        wsprintfW(tmp, L"%d", g_pxPerSample); WritePrivateProfileStringW(L"config", L"px_per_sample", tmp, g_iniPath);
+        wsprintfW(tmp, L"%d", g_maxMs);       WritePrivateProfileStringW(L"config", L"max_ms",       tmp, g_iniPath);
+        wsprintfW(tmp, L"%d", g_thLow);       WritePrivateProfileStringW(L"config", L"th_low_ms",    tmp, g_iniPath);
+        wsprintfW(tmp, L"%d", g_thHigh);      WritePrivateProfileStringW(L"config", L"th_high_ms",   tmp, g_iniPath);
+        WritePrivateProfileStringW(L"config", L"scale", L"hybrid", g_iniPath);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 运行日志（只在关键事件写一行，便于事后定位“为什么退了”）
+// ---------------------------------------------------------------------------
+static void LogEvent(const char* tag)
+{
+    if (g_logPath[0] == L'\0')
+    {
+        wchar_t dir[MAX_PATH];
+        GetExeDir(dir, MAX_PATH);
+        wsprintfW(g_logPath, L"%s\\TMGraph.log", dir);
+    }
+    HANDLE f = CreateFileW(g_logPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    // 超过 256KB 就清零重来，避免长期运行把日志撑大
+    LARGE_INTEGER sz;
+    if (GetFileSizeEx(f, &sz) && sz.QuadPart > 256 * 1024)
+    {
+        SetFilePointer(f, 0, nullptr, FILE_BEGIN);
+        SetEndOfFile(f);
+    }
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char line[256];
+    wsprintfA(line, "%04d-%02d-%02d %02d:%02d:%02d  %s\r\n",
+              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, tag);
+    DWORD wr = 0;
+    SetFilePointer(f, 0, nullptr, FILE_END);
+    WriteFile(f, line, (DWORD)strlen(line), &wr, nullptr);
+    CloseHandle(f);
+}
+
+static void LogEventF(const char* tag, int value)
+{
+    char buf[128];
+    wsprintfA(buf, "%s=%d", tag, value);
+    LogEvent(buf);
+}
+
+// ---------------------------------------------------------------------------
+// 共享内存
+// ---------------------------------------------------------------------------
+static void CreateShared()
+{
+    g_hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                sizeof(TMPingShared), TMPING_SHM_NAME);
+    if (g_hMap)
+    {
+        g_shm = (TMPingShared*)MapViewOfFile(g_hMap, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (g_shm)
+        {
+            g_shm->total = 0;
+            g_shm->head = 0;
+            g_shm->alive = 1;
+        }
+    }
+}
+
+static void DestroyShared()
+{
+    if (g_shm) { g_shm->alive = 0; UnmapViewOfFile(g_shm); g_shm = nullptr; }
+    if (g_hMap) { CloseHandle(g_hMap); g_hMap = nullptr; }
+}
+
+// ---------------------------------------------------------------------------
+// 采样
+// ---------------------------------------------------------------------------
+static void PushSample(unsigned long long tick, int rtt)
+{
+    EnterCriticalSection(&g_cs);
+    LONG h = g_head;
+    g_ring[h].tick = tick;
+    g_ring[h].rtt = rtt;
+    g_head = (h + 1) % TMPING_MAX_SAMPLES;
+    g_total = g_total + 1;
+    if (g_total > 0x40000000)                    // 防溢出：整体回绕
+    {
+        g_total = TMPING_MAX_SAMPLES;
+    }
+    LeaveCriticalSection(&g_cs);
+
+    if (g_shm)
+    {
+        LONG sh = g_shm->head;
+        g_shm->s[sh].tick = tick;
+        g_shm->s[sh].rtt = rtt;
+        MemoryBarrier();
+        g_shm->head = (sh + 1) % TMPING_MAX_SAMPLES;
+        g_shm->total = g_shm->total + 1;
+        if (g_shm->total > 0x40000000) g_shm->total = TMPING_MAX_SAMPLES;
+    }
+}
+
+static unsigned long ResolveHost(const wchar_t* host)
+{
+    char narrow[128] = {0};
+    WideCharToMultiByte(CP_ACP, 0, host, -1, narrow, sizeof(narrow) - 1, nullptr, nullptr);
+    unsigned long ip = inet_addr(narrow);
+    if (ip != INADDR_NONE) return ip;
+    struct hostent* he = gethostbyname(narrow);
+    if (he && he->h_addr_list && he->h_addr_list[0])
+    {
+        unsigned long out = 0;
+        memcpy(&out, he->h_addr_list[0], 4);
+        return out;
+    }
+    return INADDR_NONE;
+}
+
+static DWORD WINAPI PingThreadProc(LPVOID)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    char sendData[16] = {0};
+    unsigned long long lastResolve = 0;
+    unsigned long ip = INADDR_NONE;
+
+    for (;;)
+    {
+        if (InterlockedCompareExchange(&g_stop, 0, 0)) break;
+
+        unsigned long long now = GetTickCount64();
+        if (ip == INADDR_NONE || now - lastResolve > 30000)
+        {
+            ip = ResolveHost(g_host);
+            lastResolve = now;
+        }
+
+        int rtt = -1;
+        HANDLE hIcmp = pIcmpCreateFile ? pIcmpCreateFile() : nullptr;
+        if (ip != INADDR_NONE && pIcmpSendEcho && hIcmp && hIcmp != INVALID_HANDLE_VALUE)
+        {
+            BYTE replyBuf[sizeof(ICMP_ECHO_REPLY_T) + 64];
+            DWORD n = pIcmpSendEcho(hIcmp, ip, sendData, sizeof(sendData), nullptr,
+                                    replyBuf, sizeof(replyBuf), (DWORD)g_timeoutMs);
+            if (n > 0)
+            {
+                ICMP_ECHO_REPLY_T* pReply = (ICMP_ECHO_REPLY_T*)replyBuf;
+                if (pReply->Status == 0) rtt = (int)pReply->RoundTripTime;
+            }
+        }
+        if (hIcmp && hIcmp != INVALID_HANDLE_VALUE && pIcmpCloseHandle) pIcmpCloseHandle(hIcmp);
+
+        PushSample(GetTickCount64(), rtt);
+
+        // 保持稳定节拍
+        unsigned long long spent = GetTickCount64() - now;
+        int wait = g_intervalMs - (int)spent;
+        if (wait > 5) Sleep((DWORD)wait);
+        else Sleep(5);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 绘制
+// ---------------------------------------------------------------------------
+#define COL_BG        RGB(43, 62, 81)
+#define COL_EDGE_L    RGB(57, 75, 93)
+#define COL_EDGE_R    RGB(33, 47, 61)
+#define COL_GRID      RGB(58, 79, 99)
+#define COL_GREEN     RGB(76, 200, 92)
+#define COL_AMBER     RGB(245, 191, 64)
+#define COL_RED       RGB(232, 72, 60)
+
+// 纵轴映射。
+// 0 = linear、1 = sqrt、2 = log、3 = hybrid（默认）
+// hybrid：0 .. th_high 走线性，占底部 40%；th_high .. max_ms 走对数，占上面 60%。
+//   这样 0ms 就落在左下角原点，正常 20~40ms 贴着底边小幅跳动（看得清抖动），
+//   几百毫秒的尖峰仍然明显抬起、超时顶到最上面。
+//   纯 log 的毛病：log(26)/log(1001)≈0.47，25ms 会画在半腰，看着像"居中"。
+#define HYBRID_KNEE_CAP 0.40
+
+static int ValueToY(int v, int top, int bottom)
+{
+    if (v < 0) v = 0;
+    if (v > g_maxMs) v = g_maxMs;
+    double t;
+    if (g_scale == 1)      t = sqrt((double)v / (double)g_maxMs);
+    else if (g_scale == 2) t = log(1.0 + (double)v) / log(1.0 + (double)g_maxMs);
+    else if (g_scale == 3)
+    {
+        double knee = (double)g_thHigh;
+        if (knee < 30.0)            knee = 30.0;
+        if (knee > g_maxMs * 0.7)   knee = g_maxMs * 0.7;
+        if ((double)v <= knee)
+        {
+            t = HYBRID_KNEE_CAP * (double)v / knee;
+        }
+        else
+        {
+            double span = log((double)g_maxMs / knee);
+            t = HYBRID_KNEE_CAP + (1.0 - HYBRID_KNEE_CAP) *
+                (span > 0 ? log((double)v / knee) / span : 1.0);
+        }
+    }
+    else                   t = (double)v / (double)g_maxMs;
+    if (t > 1.0) t = 1.0;
+    return bottom - (int)(t * (bottom - top) + 0.5);
+}
+
+// 超时样本按 timeout_ms 取值：既在右端显示具体毫秒数，也画到接近顶端
+static int LatToY(int rtt, int top, int bottom)
+{
+    return ValueToY(rtt < 0 ? g_timeoutMs : rtt, top, bottom);
+}
+
+static int SevOf(int rtt)
+{
+    if (rtt < 0) return 2;
+    if (rtt >= g_thHigh) return 2;
+    if (rtt >= g_thLow) return 1;
+    return 0;
+}
+
+static void DrawSpark(HDC dc, int w, int h)
+{
+    int top = 4, bottom = h - 4;
+    if (bottom - top < 8) { top = 1; bottom = h - 2; }
+
+    // 阈值参考线
+    HPEN grid = CreatePen(PS_SOLID, 1, COL_GRID);
+    HGDIOBJ oldPen = SelectObject(dc, grid);
+    int gy[2] = {LatToY(g_thLow, top, bottom), LatToY(g_thHigh, top, bottom)};
+    for (int i = 0; i < 2; i++)
+    {
+        MoveToEx(dc, 3, gy[i], nullptr);
+        LineTo(dc, w - 4, gy[i]);
+    }
+    DeleteObject(SelectObject(dc, oldPen));
+
+    // 采样快照
+    g_viewMax = -1;
+    int n = (int)g_total;
+    if (n > TMPING_MAX_SAMPLES) n = TMPING_MAX_SAMPLES;
+    static TMPingSample buf[TMPING_MAX_SAMPLES];
+    if (n > 0)
+    {
+        EnterCriticalSection(&g_cs);
+        int start = ((int)g_head - n + TMPING_MAX_SAMPLES * 2) % TMPING_MAX_SAMPLES;
+        for (int i = 0; i < n; i++) buf[i] = g_ring[(start + i) % TMPING_MAX_SAMPLES];
+        LeaveCriticalSection(&g_cs);
+
+        // 采样间距按宽度自适应：整个缓冲（100 点 = 10 秒）正好铺满折线区
+        double step = (w - 7) / (double)(TMPING_MAX_SAMPLES - 1);
+        if (step < 1.0) step = 1.0;
+        int vis = (int)((w - 7) / step) + 1;
+        if (vis < 2) vis = 2;
+        if (vis > n) vis = n;
+        int first = n - vis;
+
+        // 「最大」= 当前折线可见时间窗内的最大延迟（超时按 timeout_ms 计）
+        int vmax = 0;
+        for (int i = 0; i < vis; i++)
+        {
+            int v = buf[first + i].rtt < 0 ? g_timeoutMs : buf[first + i].rtt;
+            if (v > vmax) vmax = v;
+        }
+        g_viewMax = vmax;
+
+        // 三支画笔常驻复用：原先每帧 CreatePen + DeleteObject，
+        // 而最后选入 DC 的那支在 DeleteObject 时仍处于选中状态，
+        // 删除会失败 —— 每帧泄漏 1 个 GDI 对象，10 Hz 下约 9 个/秒，
+        // 四十分钟即可耗尽 10000 个 GDI 句柄配额，导致整个桌面停止刷新（卡死）。
+        static HPEN s_pen[3] = {nullptr, nullptr, nullptr};
+        if (!s_pen[0])
+        {
+            s_pen[0] = CreatePen(PS_SOLID, 2, COL_GREEN);
+            s_pen[1] = CreatePen(PS_SOLID, 2, COL_AMBER);
+            s_pen[2] = CreatePen(PS_SOLID, 2, COL_RED);
+        }
+        HGDIOBJ oldSparkPen = SelectObject(dc, s_pen[0]);
+
+        int px = 0, py = 0, psev = 0;
+        for (int i = 0; i < vis; i++)
+        {
+            const TMPingSample& s = buf[first + i];
+            int x = w - 4 - (int)((vis - 1 - i) * step + 0.5);
+            int y = LatToY(s.rtt, top, bottom);
+            int sev = SevOf(s.rtt);
+            if (i == 0)
+            {
+                px = x; py = y; psev = sev;
+                continue;
+            }
+            int segSev = (sev > psev) ? sev : psev;
+            SelectObject(dc, s_pen[segSev]);
+            MoveToEx(dc, px, py, nullptr);
+            LineTo(dc, x, y);
+            px = x; py = y; psev = sev;
+        }
+
+        // 最新点标记
+        COLORREF dotColor = (psev == 2) ? COL_RED : ((psev == 1) ? COL_AMBER : COL_GREEN);
+        static HBRUSH s_dotBrush = nullptr;
+        static COLORREF s_dotColor = 0xFFFFFFFF;
+        if (!s_dotBrush || s_dotColor != dotColor)
+        {
+            HBRUSH nb = CreateSolidBrush(dotColor);
+            if (nb)
+            {
+                if (s_dotBrush) DeleteObject(s_dotBrush);
+                s_dotBrush = nb;
+                s_dotColor = dotColor;
+            }
+        }
+        if (s_dotBrush)
+        {
+            RECT lr = {px - 2, py - 2, px + 2, py + 3};
+            FillRect(dc, &lr, s_dotBrush);
+        }
+
+        // 退出前把画笔解选，DC 与画笔不再互相持有
+        SelectObject(dc, oldSparkPen);
+    }
+
+}
+
+// ---------------------------------------------------------------------------
+// 整层面板：左侧折线 + 右侧「最大」块（与皮肤下半层的「延迟」块同尺寸）
+// ---------------------------------------------------------------------------
+#define COL_BORDER    RGB(70, 87, 104)
+// 「延迟」「最大」两块：淡蓝底 + 深色标签 + 按阈值着色的数字
+#define COL_CELL_BG   RGB(220, 233, 249)
+#define COL_LABEL     RGB(26, 40, 55)
+#define COL_V_GREEN   RGB(30, 158, 74)
+#define COL_V_AMBER   RGB(198, 140, 0)
+#define COL_V_RED     RGB(214, 56, 46)
+
+static COLORREF SevColor(int sev)
+{
+    return (sev >= 2) ? COL_V_RED : ((sev == 1) ? COL_V_AMBER : COL_V_GREEN);
+}
+
+static HFONT g_fontLabel = nullptr;
+static HFONT g_fontValue = nullptr;
+static int   g_fontH = 0;
+
+static void EnsureFonts(int h)
+{
+    if (g_fontLabel && g_fontH == h) return;
+    if (g_fontLabel) { DeleteObject(g_fontLabel); g_fontLabel = nullptr; }
+    if (g_fontValue) { DeleteObject(g_fontValue); g_fontValue = nullptr; }
+
+    HDC sdc = GetDC(nullptr);
+    int dpi = GetDeviceCaps(sdc, LOGPIXELSY);
+    ReleaseDC(nullptr, sdc);
+
+    double unit = (double)h / 41.0;                  // 1 布局单位 = ? 物理像素
+    int labelPx = (int)(25.0 * unit / 2.0);          // 皮肤位图（2 倍图）里标签字高 25px
+    if (labelPx < 8) labelPx = 8;
+
+    g_fontLabel = CreateFontW(-labelPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+    g_fontValue = CreateFontW(-MulDiv(10, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Semibold");
+    g_fontH = h;
+}
+
+// 画一个「标签 + 数值」块（淡蓝底、深色标签、数值按阈值着色）
+static void DrawCellText(HDC dc, int x0, int x1, int h,
+                         const wchar_t* label, const wchar_t* value, COLORREF valueColor, int padTop)
+{
+    EnsureFonts(h);
+    int split = (int)(h * 0.49 + 0.5);
+
+    SetBkMode(dc, TRANSPARENT);
+
+    RECT r1 = {x0, padTop, x1, split + padTop};
+    SetTextColor(dc, COL_LABEL);
+    HGDIOBJ old = SelectObject(dc, g_fontLabel);
+    DrawTextW(dc, label, -1, &r1, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    RECT r2 = {x0, split, x1, h};
+    SetTextColor(dc, valueColor);
+    SelectObject(dc, g_fontValue);
+    DrawTextW(dc, value, -1, &r2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    SelectObject(dc, old);
+}
+
+// 当前延迟（最新一个采样；超时按 timeout_ms 计）与对应颜色
+static int LatestLatency()
+{
+    if (g_total <= 0) return -1;
+    EnterCriticalSection(&g_cs);
+    int idx = ((int)g_head - 1 + TMPING_MAX_SAMPLES) % TMPING_MAX_SAMPLES;
+    int rtt = g_ring[idx].rtt;
+    LeaveCriticalSection(&g_cs);
+    return rtt < 0 ? g_timeoutMs : rtt;
+}
+
+static void DrawPanel(HDC dc, int w, int h)
+{
+    RECT all = {0, 0, w, h};
+    HBRUSH bg = CreateSolidBrush(COL_BG);
+    FillRect(dc, &all, bg);
+    DeleteObject(bg);
+
+    // 右侧「最大」块：直接按皮肤布局单位取列（158..200），
+    // 与下层「延迟」块（同样按 158*sc 定位）逐像素对齐，
+    // 不能再按 h*42/41 反算 —— 那会在 150% 缩放下差 1px，接缝处出现台阶。
+    double sc = (double)w / 200.0;
+    int cellX = (int)(158.0 * sc + 0.5);
+    if (cellX < 8)     cellX = 8;
+    if (cellX > w - 8) cellX = w - 8;
+
+    if (cellX > 6) DrawSpark(dc, cellX, h);
+
+    if (w - cellX > 6)
+    {
+        RECT cr = {cellX, 0, w, h};
+        HBRUSH ob = CreateSolidBrush(COL_CELL_BG);
+        FillRect(dc, &cr, ob);
+        DeleteObject(ob);
+
+        wchar_t buf[24];
+        if (g_viewMax < 0) lstrcpyW(buf, L"--");
+        else               wsprintfW(buf, L"%d", g_viewMax);
+
+        // 与皮肤下半层「延迟」块的标签位置对齐（比视觉居中低约 2px）
+        int pad = (int)(h * 0.045 + 0.5);
+        DrawCellText(dc, cellX, w, h, L"最大", buf, SevColor(SevOf(g_viewMax)), pad);
+    }
+
+    // 外框：只补一条左缘，颜色取皮肤左缘的 rgb(57,75,93)。
+    // 顶端不画线 —— 皮肤位图的顶边本来就没有整条边框（只有左角一小段极淡高光），
+    // 之前画的整幅顶边线会压出一条浅灰杠，在蓝色块上方和转角处格外显眼。
+    HPEN pLeft = CreatePen(PS_SOLID, 1, COL_EDGE_L);
+    HGDIOBJ old = SelectObject(dc, pLeft);
+    MoveToEx(dc, 0, 0, nullptr); LineTo(dc, 0, h);
+    DeleteObject(SelectObject(dc, old));
+}
+
+// ---------------------------------------------------------------------------
+// 下层「延迟」块：TrafficMonitor 皮肤里的文字颜色是静态的（skin.xml 里写死），
+// 无法按数值变色。所以由本进程在该块位置叠一个同尺寸窗口，整块重绘：
+// 淡蓝底 + 深色「延迟」 + 按阈值着色的毫秒数。皮肤里该块只当备用画面。
+// ---------------------------------------------------------------------------
+static void DrawLatencyCell(HDC dc, int w, int h)
+{
+    RECT all = {0, 0, w, h};
+    HBRUSH bg = CreateSolidBrush(COL_CELL_BG);
+    FillRect(dc, &all, bg);
+    DeleteObject(bg);
+
+    int lat = LatestLatency();
+    wchar_t buf[24];
+    if (lat < 0) lstrcpyW(buf, L"--");
+    else         wsprintfW(buf, L"%d", lat);
+
+    int pad = (int)(h * 0.045 + 0.5);
+    DrawCellText(dc, 0, w, h, L"延迟", buf, SevColor(SevOf(lat)), pad);
+}
+
+// ---------------------------------------------------------------------------
+// 双缓冲
+// ---------------------------------------------------------------------------
+static void EnsureBackbuffer(HDC dc, HBITMAP* bmp, HDC* mdc, int* bw, int* bh, int w, int h)
+{
+    if (*mdc && w == *bw && h == *bh) return;
+    if (*bmp) { DeleteObject(*bmp); *bmp = nullptr; }
+    if (*mdc) { DeleteDC(*mdc); *mdc = nullptr; }
+
+    *mdc = CreateCompatibleDC(dc);
+    *bmp = CreateCompatibleBitmap(dc, w, h);
+    SelectObject(*mdc, *bmp);
+    *bw = w; *bh = h;
+}
+
+static void EnsureBackbuffer(int w, int h)
+{
+    HDC screen = GetDC(nullptr);
+    EnsureBackbuffer(screen, &g_memBmp, &g_memDC, &g_bufW, &g_bufH, w, h);
+    ReleaseDC(nullptr, screen);
+}
+
+static void EnsureBackbufferCell(int w, int h)
+{
+    HDC screen = GetDC(nullptr);
+    EnsureBackbuffer(screen, &g_memBmp2, &g_memDC2, &g_buf2W, &g_buf2H, w, h);
+    ReleaseDC(nullptr, screen);
+}
+
+// ---------------------------------------------------------------------------
+// 贴边定位
+// ---------------------------------------------------------------------------
+static BOOL CALLBACK EnumTmProc(HWND h, LPARAM lp)
+{
+    wchar_t cls[128] = L"";
+    GetClassNameW(h, cls, 128);
+    if (wcsncmp(cls, L"TrafficMonitor", 14) != 0) return TRUE;
+    if (!IsWindowVisible(h)) return TRUE;
+    RECT r;
+    if (!GetWindowRect(h, &r)) return TRUE;
+    if (r.right - r.left < 40 || r.bottom - r.top < 20) return TRUE;
+    *(HWND*)lp = h;
+    return FALSE;
+}
+
+static HWND FindTmWindow()
+{
+    HWND found = nullptr;
+    EnumWindows(EnumTmProc, (LPARAM)&found);
+    return found;
+}
+
+static bool ProcessAlive(DWORD pid)
+{
+    if (pid == 0) return false;
+    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    DWORD code = 0;
+    bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+}
+
+// 下层「延迟」块的位置：皮肤第 158..200 布局单位那一列，整层高。
+// 缩放用皮肤宽度反算（200 布局单位），高度会因取整差 1px，用宽度更准。
+static void PlaceAboveSkin(HWND h, int x, int y, int w, int hgt, UINT extraFlags);
+
+static void PositionCell(const RECT& r, int w, int h, int cellY, int hCell)
+{
+    double ideal = 200.0 * (double)h / 41.0;         // 宽版应有的宽度（h 是单排高度）
+    if (ideal > 1.0)
+    {
+        double ratio = (double)w / ideal;
+        if (ratio < 0.9 || ratio > 1.1)              // 不是宽版：窄版皮肤没有这一列
+        {
+            if (IsWindowVisible(g_hwndCell)) ShowWindow(g_hwndCell, SW_HIDE);
+            return;
+        }
+    }
+    double sc = (double)w / 200.0;
+    int cw = (int)(42.0 * sc + 0.5);
+    int cx = r.left + (int)(158.0 * sc + 0.5);
+    int cy = cellY;
+
+    // TrafficMonitor 每次刷新会把自己重新提上来，所以每个 tick（100ms）都要重新插一次，
+    // 否则这块会被皮肤盖住、露出皮肤里的备用画面
+    PlaceAboveSkin(g_hwndCell, cx, cy, cw, hCell, SWP_SHOWWINDOW);
+}
+
+// 把窗口插到"皮肤紧上方"这一格，而不是 HWND_TOPMOST（置顶带最上面）。
+//
+// 这一条是整个方案的关键：皮肤上面盖了什么（TM 自己的提示框、设置对话框、
+// PixPin 贴图、前置全屏程序），我们的两层就应该跟着一起被盖住 —— 因为我们是
+// 皮肤的一部分，不是浮在桌面最上层的一块贴纸。用 HWND_TOPMOST 抬到最顶，
+// 就会出现"提示框都弹出来了，折线图和延迟块还浮在人家白框上面"。
+//
+// 皮肤自己若是 TOPMOST，我们也要保持 TOPMOST 才能插得进同一层；
+// 皮肤若被设成普通窗口，我们得跟着降级，否则会永远压在所有窗口上面。
+// 本窗口是否排在皮肤之上（z 序更靠前）。用来校验插层结果，不靠假设。
+static bool IsAboveSkin(HWND h)
+{
+    if (!h || !g_tmWnd || !IsWindow(g_tmWnd)) return false;
+    for (HWND w = GetTopWindow(nullptr); w; w = GetWindow(w, GW_HWNDNEXT))
+    {
+        if (w == h) return true;            // 先遇到自己 => 自己在皮肤上面
+        if (w == g_tmWnd) return false;     // 先遇到皮肤 => 自己在下面
+    }
+    return false;
+}
+
+// TM 自己的、可见的、且与皮肤矩形相交的弹窗（信息提示框 / 右键菜单 / 设置框）。
+// 我们要排在它**下面**：它是 TM 弹出来的，理应在最上面，盖住我们才是正常观感。
+static HWND FindTmPopupOverSkin()
+{
+    RECT s;
+    if (!g_tmWnd || !GetWindowRect(g_tmWnd, &s)) return nullptr;
+
+    for (HWND w = GetTopWindow(nullptr); w; w = GetWindow(w, GW_HWNDNEXT))
+    {
+        if (w == g_tmWnd) break;
+        if (w == g_hwnd || w == g_hwndCell) continue;
+        if (!IsWindowVisible(w)) continue;
+
+        DWORD pid = 0;
+        GetWindowThreadProcessId(w, &pid);
+        if (pid != g_tmPid) continue;
+
+        RECT o;
+        if (!GetWindowRect(w, &o)) continue;
+        if (o.right - o.left < 8 || o.bottom - o.top < 8) continue;
+        if (o.right <= s.left || o.left >= s.right ||
+            o.bottom <= s.top || o.top >= s.bottom) continue;   // 不相交
+        return w;
+    }
+    return nullptr;
+}
+
+static void PlaceAboveSkin(HWND h, int x, int y, int w, int hgt, UINT extraFlags)
+{
+    if (!h) return;
+    if (!g_tmWnd || !IsWindow(g_tmWnd)) return;
+
+    LONG skinEx = GetWindowLongW(g_tmWnd, GWL_EXSTYLE);
+    LONG mineEx = GetWindowLongW(h, GWL_EXSTYLE);
+    bool skinTop = (skinEx & WS_EX_TOPMOST) != 0;
+
+    if (!skinTop && (mineEx & WS_EX_TOPMOST))
+        SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    // 第一步：位置 + 显隐，不带 z 序。这一步几乎不会失败。
+    SetWindowPos(h, nullptr, x, y, w, hgt,
+                 SWP_NOZORDER | SWP_NOACTIVATE | extraFlags);
+
+    // 第二步：调 z 序。
+    // SetWindowPos 的 hWndInsertAfter 语义是"把本窗口排在锚点**之后（下方）**"（已用受控窗口验证）。
+    // 锚点选择：
+    //   ① TM 有弹窗压在皮肤上 → 锚点取该弹窗，我们排在它下面（弹窗在上、我们在下、皮肤在最下）
+    //   ② 没有弹窗 → 锚点取"皮肤正上方那个窗口"，我们排在它下面，即紧贴皮肤上沿
+    // 注意绝不能直接传皮肤句柄：那是把自己压到皮肤**下面**，整块会被皮肤位图盖住。
+    HWND anchor = FindTmPopupOverSkin();
+    if (!anchor) anchor = GetWindow(g_tmWnd, GW_HWNDPREV);
+    while (anchor && (anchor == g_hwnd || anchor == g_hwndCell || anchor == h))
+        anchor = GetWindow(anchor, GW_HWNDPREV);
+
+    SetWindowPos(h, anchor ? anchor : HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    // 校验：插完必须真的在皮肤之上。不在（跨进程 z 序被拒、锚点被销毁等）就退到置顶，
+    // 宁可压在弹窗上面，也不能整块消失。
+    if (!IsAboveSkin(h))
+    {
+        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        static int fb = 0;
+        if (++fb % 50 == 1) LogEvent("z fallback: topmost");
+    }
+}
+
+
+
+static void UpdatePosition()
+{
+    if (g_tmWnd && !IsWindow(g_tmWnd)) g_tmWnd = nullptr;
+
+    if (!g_tmWnd)
+    {
+        g_tmWnd = FindTmWindow();
+        if (g_tmWnd) GetWindowThreadProcessId(g_tmWnd, &g_tmPid);
+    }
+
+    if (!g_tmWnd)
+    {
+        if (IsWindowVisible(g_hwnd)) ShowWindow(g_hwnd, SW_HIDE);
+        if (g_hwndCell && IsWindowVisible(g_hwndCell)) ShowWindow(g_hwndCell, SW_HIDE);
+        // 皮肤窗口暂时消失（换皮肤、重启 TM、隐藏）时只隐藏自己；
+        // 只有等够 30 秒、且曾经锁定过 TM、且该进程确实退了，才认为用户不要折线图了
+        if (++g_missCount > 300 && g_tmPid != 0 && !ProcessAlive(g_tmPid))
+        {
+            LogEvent("exit: TrafficMonitor process gone");
+            PostQuitMessage(0);
+        }
+        return;
+    }
+
+    g_missCount = 0;
+
+    if (!g_loggedDock)
+    {
+        g_loggedDock = true;
+        LogEventF("docked tm_pid", (int)g_tmPid);
+    }
+
+    RECT r;
+    if (!GetWindowRect(g_tmWnd, &r)) return;
+
+    // 皮肤自己被 TM 藏了（"隐藏悬浮窗"/热键）时，这两层也必须跟着消失
+    if (!IsWindowVisible(g_tmWnd))
+    {
+        if (IsWindowVisible(g_hwnd)) ShowWindow(g_hwnd, SW_HIDE);
+        if (g_hwndCell && IsWindowVisible(g_hwndCell)) ShowWindow(g_hwndCell, SW_HIDE);
+        return;
+    }
+
+    // 皮肤是 200x82 的双层：上半层由本窗口整块重绘（折线 + 最大），
+    // 下半层是皮肤自己的网速/CPU/内存/延迟那一排。
+    // 两层都在皮肤窗口的矩形"里面"，所以鼠标压上去时能穿透到底下的皮肤 ——
+    // TM 的信息弹窗是靠"鼠标在皮肤窗口内"触发的，压在窗口外面就永远不会弹。
+    int w      = r.right - r.left;
+    int hTotal = r.bottom - r.top;
+    if (w < 8 || hTotal < 8) return;
+
+    // 皮肤有两种：200x82 的双层（上面那排由本窗口画）和原来的 200x41 单层。
+    // 用"宽度换算出的布局单位高度"判断，两种都能自适应 —— 换回旧皮肤也不会变形。
+    double unitsH = (double)hTotal * 200.0 / (double)w;
+    double sc = (double)w / 200.0;
+
+    int hRow, y;
+    int cellY, cellH;
+    bool dual = unitsH > 60.0;
+    if (dual)
+    {
+        hRow  = hTotal / 2;
+        y     = r.top;
+        cellY = r.top + hRow;
+        cellH = hTotal - hRow;
+    }
+    else
+    {
+        hRow  = hTotal;
+        y     = r.top - hTotal;
+        if (y < 0) y = r.bottom;     // 皮肤贴到屏幕顶部时改放下方，避免被裁掉
+        cellY = r.top;
+        cellH = hTotal;
+    }
+    (void)sc;
+
+    // 每拍都重新插一次（位置+z 序）：位置是为了拖动跟手，z 序是为了
+    // 始终紧贴在皮肤正上方 —— 皮肤上面跳出提示框/设置框时，它们也在我们上面。
+    PlaceAboveSkin(g_hwnd, r.left, y, w, hRow, SWP_SHOWWINDOW);
+    if (g_hwndCell) PositionCell(r, w, hRow, cellY, cellH);
+}
+
+// ---------------------------------------------------------------------------
+// 实时跟随：皮肤窗口移动/缩放时系统会发 EVENT_OBJECT_LOCATIONCHANGE，
+// 用 WINEVENT_OUTOFCONTEXT 挂在本进程消息循环里，拖动时按帧同步位置，
+// 否则 100ms 轮询会让上下两层"错开一截"，就是用户看到的割裂。
+// ---------------------------------------------------------------------------
+static HWINEVENTHOOK g_hookLoc = nullptr;
+static HWINEVENTHOOK g_hookMove = nullptr;
+
+static void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD ev, HWND hwnd,
+                                  LONG idObject, LONG idChild, DWORD, DWORD)
+{
+    if (ev == EVENT_OBJECT_LOCATIONCHANGE)
+    {
+        if (hwnd && hwnd == g_tmWnd && idObject == OBJID_WINDOW && idChild == 0)
+            UpdatePosition();
+        return;
+    }
+    if (ev == EVENT_SYSTEM_MOVESIZESTART)
+    {
+        if (g_tmWnd && hwnd == g_tmWnd) SetTimer(g_hwnd, 2, 16, nullptr);
+        return;
+    }
+    if (ev == EVENT_SYSTEM_MOVESIZEEND)
+    {
+        KillTimer(g_hwnd, 2);
+        UpdatePosition();
+    }
+}
+
+static void InstallTracking()
+{
+    g_hookLoc = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+                                nullptr, WinEventProc, 0, 0,
+                                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    g_hookMove = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+                                 nullptr, WinEventProc, 0, 0,
+                                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    LogEventF("win event hook loc", g_hookLoc ? 1 : 0);
+    LogEventF("win event hook move", g_hookMove ? 1 : 0);
+}
+
+// ---------------------------------------------------------------------------
+// 窗口过程
+// ---------------------------------------------------------------------------
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_NCHITTEST:
+        if (hwnd == g_hwndCell) return HTTRANSPARENT;
+        break;
+
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        int w = rc.right - rc.left, h = rc.bottom - rc.top;
+        if (w > 0 && h > 0)
+        {
+            if (hwnd == g_hwndCell)
+            {
+                EnsureBackbufferCell(w, h);
+                DrawLatencyCell(g_memDC2, w, h);
+                BitBlt(dc, 0, 0, w, h, g_memDC2, 0, 0, SRCCOPY);
+            }
+            else
+            {
+                EnsureBackbuffer(w, h);
+                DrawPanel(g_memDC, w, h);
+                BitBlt(dc, 0, 0, w, h, g_memDC, 0, 0, SRCCOPY);
+            }
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_TIMER:
+        UpdatePosition();
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        if (g_hwndCell) InvalidateRect(g_hwndCell, nullptr, FALSE);
+        return 0;
+
+    case WM_ENDSESSION:
+        if (wp) LogEvent("exit: windows session ends");
+        return 0;
+
+    case WM_DESTROY:
+        if (hwnd == g_hwnd) PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------------------------------------------------------------------
+// 截图自检模式：TMGraph.exe --snapshot out.bmp
+// ---------------------------------------------------------------------------
+static void SnapshotMode(const wchar_t* path)
+{
+    ULONGLONG t = GetTickCount64();
+    for (int i = 0; i < 96; i++)
+    {
+        int rtt;
+        if (i < 30)       rtt = 18 + (i % 6);
+        else if (i < 50)  rtt = 30 + (i % 18);
+        else if (i < 60)  rtt = 55 + (i % 25);
+        else if (i < 70)  rtt = 120 + (i % 90);
+        else if (i < 78)  rtt = 260 + (i % 240);
+        else if (i < 84)  rtt = 900;
+        else              rtt = 22 + (i % 8);
+        if (i == 74) rtt = -1;      // 超时：按 timeout_ms 显示
+        PushSample(t + i * 100, rtt);
+    }
+
+    int w = 300, h = 61;        // 200×41 布局单位 @150%
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    HDC screen = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(screen);
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ old = SelectObject(dc, bmp);
+    DrawPanel(dc, w, h);
+    SelectObject(dc, old);
+
+    BITMAPFILEHEADER bf;
+    memset(&bf, 0, sizeof(bf));
+    bf.bfType = 0x4D42;
+    bf.bfOffBits = sizeof(bf) + sizeof(BITMAPINFOHEADER);
+    bf.bfSize = bf.bfOffBits + w * h * 4;
+
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f != INVALID_HANDLE_VALUE)
+    {
+        DWORD wr = 0;
+        WriteFile(f, &bf, sizeof(bf), &wr, nullptr);
+        WriteFile(f, &bi.bmiHeader, sizeof(BITMAPINFOHEADER), &wr, nullptr);
+        WriteFile(f, bits, w * h * 4, &wr, nullptr);
+        CloseHandle(f);
+    }
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    ReleaseDC(nullptr, screen);
+}
+
+// ---------------------------------------------------------------------------
+// 入口
+// ---------------------------------------------------------------------------
+// MinGW 头文件可能缺少 DPI 感知声明，手动取地址
+typedef BOOL(WINAPI* PFN_SetProcessDpiAwarenessContext)(HANDLE);
+
+static void MakeDpiAware()
+{
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    PFN_SetProcessDpiAwarenessContext p =
+        (PFN_SetProcessDpiAwarenessContext)GetProcAddress(u, "SetProcessDpiAwarenessContext");
+    if (p && p((HANDLE)-4)) return;                 // PER_MONITOR_AWARE_V2
+    p = (PFN_SetProcessDpiAwarenessContext)GetProcAddress(u, "SetProcessDpiAwarenessContext");
+    if (p && p((HANDLE)-3)) return;                 // PER_MONITOR_AWARE
+    // 兜底：系统级 DPI 感知
+    typedef BOOL(WINAPI* PFN_SetProcessDPIAware)(void);
+    PFN_SetProcessDPIAware q = (PFN_SetProcessDPIAware)GetProcAddress(u, "SetProcessDPIAware");
+    if (q) q();
+}
+
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
+{
+    MakeDpiAware();
+
+    InitializeCriticalSection(&g_cs);
+    LoadConfig();
+
+    const wchar_t* cmd = GetCommandLineW();
+    if (wcsstr(cmd, L"--snapshot"))
+    {
+        const wchar_t* p = wcsstr(cmd, L"--snapshot");
+        p += 10;
+        while (*p == L' ' || *p == L'\t') p++;
+        wchar_t path[MAX_PATH] = L"snapshot.bmp";
+        if (*p == L'"')
+        {
+            p++;
+            int i = 0;
+            while (*p && *p != L'"' && i < MAX_PATH - 1) path[i++] = *p++;
+            path[i] = L'\0';
+        }
+        else
+        {
+            int i = 0;
+            while (*p && *p != L' ' && i < MAX_PATH - 1) path[i++] = *p++;
+            path[i] = L'\0';
+        }
+        SnapshotMode(path);
+        return 0;
+    }
+
+    // 单实例
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\TMGraphSingleton");
+    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        CloseHandle(hMutex);
+        return 0;                       // 已在运行：计划任务每分钟的重复唤醒会走到这里
+    }
+
+    LogEventF("start width_units", g_widthUnits);
+
+    HMODULE hIp = LoadLibraryW(L"iphlpapi.dll");
+    if (hIp)
+    {
+        pIcmpCreateFile  = (PFN_IcmpCreateFile)GetProcAddress(hIp, "IcmpCreateFile");
+        pIcmpSendEcho    = (PFN_IcmpSendEcho)GetProcAddress(hIp, "IcmpSendEcho");
+        pIcmpCloseHandle = (PFN_IcmpCloseHandle)GetProcAddress(hIp, "IcmpCloseHandle");
+    }
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    CreateShared();
+
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"TMGraphOverlay";
+    wc.hCursor = nullptr;
+    wc.style = 0;
+    if (!RegisterClassExW(&wc)) return 1;
+
+    // 两层都必须是"鼠标穿透"的：皮肤窗口在它们下面，
+    // 光标压在我们画的东西上时，鼠标消息要照常落到皮肤上 —— TM 的信息弹窗
+    // 是靠"鼠标在皮肤窗口内"触发的，挡住就等于把弹窗关掉了。
+    // 顶层窗口要真正做到穿透，必须 LAYERED + TRANSPARENT 两个样式一起给，
+    // 光有 WS_EX_TRANSPARENT（或 WM_NCHITTEST 返回 HTTRANSPARENT）是不够的。
+    g_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+                             WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                             L"TMGraphOverlay", L"TMGraph", WS_POPUP,
+                             0, 0, 10, 10, nullptr, nullptr, hInst, nullptr);
+    if (!g_hwnd) return 1;
+    SetLayeredWindowAttributes(g_hwnd, 0, 255, LWA_ALPHA);
+
+    // 下层「延迟」块：同样穿透，绝不挡住用户拖动皮肤
+    g_hwndCell = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+                                 WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                                 L"TMGraphOverlay", L"TMGraphCell", WS_POPUP,
+                                 0, 0, 10, 10, nullptr, nullptr, hInst, nullptr);
+    if (g_hwndCell) SetLayeredWindowAttributes(g_hwndCell, 0, 255, LWA_ALPHA);
+
+    HANDLE hThread = CreateThread(nullptr, 0, PingThreadProc, nullptr, 0, nullptr);
+
+    InstallTracking();
+    SetTimer(g_hwnd, 1, 100, nullptr);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    InterlockedExchange(&g_stop, 1);
+    if (hThread) { WaitForSingleObject(hThread, 2000); CloseHandle(hThread); }
+
+    LogEvent("exit: message loop end");
+
+    DestroyShared();
+    if (g_hwndCell) DestroyWindow(g_hwndCell);
+    if (g_hwnd) DestroyWindow(g_hwnd);
+    if (g_memBmp) DeleteObject(g_memBmp);
+    if (g_memDC) DeleteDC(g_memDC);
+    if (g_memBmp2) DeleteObject(g_memBmp2);
+    if (g_memDC2) DeleteDC(g_memDC2);
+    WSACleanup();
+    return 0;
+}

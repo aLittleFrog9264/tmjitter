@@ -1,0 +1,14 @@
+# 默认按文本处理，Windows 脚本保持 CRLF
+* text=auto
+
+*.bat   text eol=crlf
+*.ps1   text eol=crlf
+*.cpp   text
+*.h     text
+*.ini   text
+*.xml   text
+
+*.bmp   binary
+*.png   binary
+*.exe   binary
+*.dll   binary
