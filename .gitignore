@@ -23,3 +23,6 @@ desktop.ini
 
 # 运行期产物（程序首次运行会在 exe 同目录生成 ini）
 bin/*.ini
+
+# 发布包（由 scripts/make-release.ps1 生成，不纳入版本库）
+dist/

@@ -1,21 +1,34 @@
 # TMJitter
 
-给 [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) 增加**网络延迟折线图**与**延迟 / 抖动 / 丢包**显示。
+给 [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) 增加**网络延迟柱状图**与**延迟 / 抖动 / 丢包**显示。
 纯 Win32 API 实现，无 MFC / STL 依赖，单文件源码，可由 zig（或任意 MinGW-w64 工具链）编译为 x64 无控制台程序。
 
 ![运行效果](docs/p_hover.png)
 
-> 上图：左侧为 10 Hz ICMP 延迟折线（<40 ms 绿 / 40–90 ms 黄 / >90 ms 红），右侧浅蓝块为「最大 RTT」与「当前延迟」；
+> 上图：左侧为 10 Hz ICMP 延迟采样（<40 ms 绿 / 40–90 ms 黄 / >90 ms 红），右侧浅蓝块为「最大 RTT」与「当前延迟」；
 > 鼠标悬停在皮肤任意位置时，TrafficMonitor 自带的信息弹窗依然会浮在上述内容之上。
 
 ---
+
+## 0. 下载
+
+本仓库**只提供组件**，不包含 TrafficMonitor 本体——请先装
+[TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor/releases)（V1.86 x64 便携版及以上）。
+
+- 想直接用：到 [Releases](../../releases) 下载 `TMJitter_v*.zip`，解压后按包内 `安装说明.txt` 复制 6 个文件；
+- 想自己编译：`pip install ziglang` 后运行 `build.ps1`，详见第 3 节；
+- 想自己出包：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.4.0`，
+  产物在 `dist\`（zip + sha256）。
+
+包内 `scripts\` 下的两个 `.bat` / `.ps1` 按作者本机路径（`D:\TrafficMonitor_V1.86_x64\TrafficMonitor`）写死，
+他人使用请按第 4 节手动复制，或先改脚本里的 `$dir`。
 
 ## 1. 组成
 
 | 文件 | 作用 |
 | --- | --- |
 | `bin/TMJitter.dll` | TrafficMonitor 插件。向皮肤提供 `TMPING`（延迟）、`TMJITTER`（抖动）、`TMLOSS`（丢包率）三个可映射项目 |
-| `bin/TMGraph.exe` | 叠加层窗口。10 Hz ICMP 采样 + 绘制折线与数字，贴靠在皮肤左侧，鼠标穿透 |
+| `bin/TMGraph.exe` | 叠加层窗口。10 Hz ICMP 采样 + 绘制柱状图 / 折线与数字，贴靠在皮肤左侧，鼠标穿透 |
 | `skin/` | 双层皮肤 `皮肤11-抖动`：200×82 逻辑单位，上层留给折线图，下层保留网速 / CPU / 内存 |
 | `bin/TMTest.exe` | 离线自检：加载 DLL、模拟主程序调用、打印各项目数值 |
 | `scripts/` | 部署与重启脚本（需管理员权限） |
