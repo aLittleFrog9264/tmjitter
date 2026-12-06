@@ -73,7 +73,7 @@ static wchar_t             g_host[128] = L"223.5.5.5";
 static int                 g_intervalMs = 100;
 static int                 g_timeoutMs = 1000;
 static int                 g_widthUnits = 200;      // 折线区宽度（布局单位）
-static int                 g_pxPerSample = 2;       // 每个采样占多少布局单位
+static int                 g_pxPerSample = 2;       // 每采样占多少布局单位（决定可见时间窗）
 static int                 g_plotMaxMs = 200;       // 折线纵轴上限；超出者压到图顶、画红色
 static int                 g_showTimeoutMs = 400;   // 「延迟」块改显 「超时」 二字的阈值
 static int                 g_thLow = 40;
@@ -423,8 +423,12 @@ static void DrawSpark(HDC dc, int w, int h)
         for (int i = 0; i < n; i++) buf[i] = g_ring[(start + i) % TMPING_MAX_SAMPLES];
         LeaveCriticalSection(&g_cs);
 
-        // 采样间距按宽度自适应：整个缓冲（100 点 = 10 秒）正好铺满折线区
-        double step = (w - 7) / (double)(TMPING_MAX_SAMPLES - 1);
+        // 采样间距：px_per_sample 是「每个样本占多少布局单位」。
+        // 折线区宽度 w 对应 (g_widthUnits - 42) 个布局单位（右侧 42 单位是数字块）。
+        // 旧写法直接用 (w-7)/511，512 点挤在 237px 里、每点不足 1px 后被 clamp 到 1px，
+        // 相邻样本的升降沿只隔 1 像素、又叠着 2px 画笔，整条折线糊成块状色带。
+        double unitPx = (g_widthUnits > 42) ? (double)w / (double)(g_widthUnits - 42) : 1.0;
+        double step = (double)g_pxPerSample * unitPx;
         if (step < 1.0) step = 1.0;
         int vis = (int)((w - 7) / step) + 1;
         if (vis < 2) vis = 2;
@@ -450,9 +454,10 @@ static void DrawSpark(HDC dc, int w, int h)
         static HPEN s_pen[3] = {nullptr, nullptr, nullptr};
         if (!s_pen[0])
         {
-            s_pen[0] = CreatePen(PS_SOLID, 2, COL_GREEN);
-            s_pen[1] = CreatePen(PS_SOLID, 2, COL_AMBER);
-            s_pen[2] = CreatePen(PS_SOLID, 2, COL_RED);
+            // 线宽 1：原先用 2，与 1px 的样本间距叠加后相邻段互相覆盖，折线糊成色带
+            s_pen[0] = CreatePen(PS_SOLID, 1, COL_GREEN);
+            s_pen[1] = CreatePen(PS_SOLID, 1, COL_AMBER);
+            s_pen[2] = CreatePen(PS_SOLID, 1, COL_RED);
         }
         HGDIOBJ oldSparkPen = SelectObject(dc, s_pen[0]);
 
@@ -1066,18 +1071,18 @@ static void SaveSurface(const wchar_t* path, int w, int h, RenderFn fn)
 static void SnapshotMode(const wchar_t* path)
 {
     ULONGLONG t = GetTickCount64();
-    for (int i = 0; i < 96; i++)
+    // 铺满整个环形缓冲（512 点 ≈ 51 秒），按真实运行时的密度渲染，
+    // 才能看出「1 像素/样本」下的实际观感。
+    for (int i = 0; i < TMPING_MAX_SAMPLES; i++)
     {
-        int rtt;
-        if (i < 30)       rtt = 18 + (i % 6);
-        else if (i < 50)  rtt = 30 + (i % 18);
-        else if (i < 60)  rtt = 55 + (i % 25);
-        else if (i < 70)  rtt = 120 + (i % 90);
-        else if (i < 78)  rtt = 260 + (i % 240);
-        else if (i < 84)  rtt = 900;
-        else              rtt = 22 + (i % 8);
-        if (i == 74) rtt = -1;      // 无回包：折线压顶，延迟块也应显示「超时」
-        if (i == 95) rtt = 430;     // 有回包但超过 timeout_show_ms：延迟块显示「超时」
+        int rtt = 22 + (int)(3.0 * sin(i * 0.7)) + (i % 3);   // 基线 21~27ms 小幅抖动
+        if (i >= 300 && i < 309)  rtt = 220 + (i % 6);        // 压顶但仍有回包
+        if (i >= 340 && i < 347)  rtt = 700;
+        if (i == 360)             rtt = -1;                   // 无回包
+        if (i >= 420 && i < 433)  rtt = 95 + (i % 70);        // 黄 / 红 过渡
+        if (i >= 460 && i < 467)  rtt = 48 + (i % 25);        // 黄
+        if (i >= 490 && i < 501)  rtt = 260 + (i % 200);
+        if (i == TMPING_MAX_SAMPLES - 1) rtt = 430;           // 延迟块应显示「超时」
         PushSample(t + i * 100, rtt);
     }
 
