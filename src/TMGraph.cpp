@@ -7,6 +7,8 @@
 //   1. 以 100ms（10 次/秒）向目标地址发 ICMP，记录 RTT；
 //   2. 在 TrafficMonitor 皮肤窗口左侧贴边显示折线图，按延迟阈值着色
 //      < 40ms 绿、40~90ms 黄、> 90ms 红；
+//      纵轴上限由 plot_max_ms 决定（默认 400），超过上限的样本一律压到图顶、
+//      以红色呈现；右侧「最大」数字仍按真实值显示（口径受 max_ms / timeout_ms 约束）；
 //   3. 把采样写入共享内存 Local\TMGraphPing，供 TMJitter.dll 复用同一份数据。
 
 #define WIN32_LEAN_AND_MEAN
@@ -70,7 +72,8 @@ static int                 g_intervalMs = 100;
 static int                 g_timeoutMs = 1000;
 static int                 g_widthUnits = 200;      // 折线区宽度（布局单位）
 static int                 g_pxPerSample = 2;       // 每个采样占多少布局单位
-static int                 g_maxMs = 1000;          // 纵轴上限（超时也按此值展示）
+static int                 g_maxMs = 1000;          // 「最大」数字的计量上限（与折线纵轴无关）
+static int                 g_plotMaxMs = 400;       // 折线纵轴上限；超出者压到图顶、画红色
 static int                 g_thLow = 40;
 static int                 g_thHigh = 90;
 static int                 g_scale = 3;            // 0=线性 1=平方根 2=对数 3=混合（默认；0 在左下角，低延迟贴底）
@@ -113,6 +116,7 @@ static void LoadConfig()
     g_widthUnits  = (int)GetPrivateProfileIntW(L"config", L"width_units",    200, g_iniPath);
     g_pxPerSample = (int)GetPrivateProfileIntW(L"config", L"px_per_sample",    2, g_iniPath);
     g_maxMs       = (int)GetPrivateProfileIntW(L"config", L"max_ms",        1000, g_iniPath);
+    g_plotMaxMs   = (int)GetPrivateProfileIntW(L"config", L"plot_max_ms",    400, g_iniPath);
     g_thLow       = (int)GetPrivateProfileIntW(L"config", L"th_low_ms",       40, g_iniPath);
     g_thHigh      = (int)GetPrivateProfileIntW(L"config", L"th_high_ms",      90, g_iniPath);
 
@@ -133,7 +137,11 @@ static void LoadConfig()
     if (g_pxPerSample > 8)   g_pxPerSample = 8;
     if (g_maxMs < 40)        g_maxMs = 40;
     if (g_maxMs > 3000)      g_maxMs = 3000;
-    if (g_thHigh >= g_maxMs) g_thHigh = g_maxMs - 10;
+    // 折线纵轴上限：不得低于 40ms，也不得超过「最大」的计量上限（否则顶部没有意义）
+    if (g_plotMaxMs < 40)         g_plotMaxMs = 40;
+    if (g_plotMaxMs > g_maxMs)    g_plotMaxMs = g_maxMs;
+    if (g_thHigh >= g_plotMaxMs)  g_thHigh = g_plotMaxMs - 10;
+    if (g_thHigh <= g_thLow)      g_thHigh = g_thLow + 10;
 
     wchar_t exist[8];
     GetPrivateProfileStringW(L"config", L"host", L"", exist, 8, g_iniPath);
@@ -148,7 +156,21 @@ static void LoadConfig()
         wsprintfW(tmp, L"%d", g_maxMs);       WritePrivateProfileStringW(L"config", L"max_ms",       tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_thLow);       WritePrivateProfileStringW(L"config", L"th_low_ms",    tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_thHigh);      WritePrivateProfileStringW(L"config", L"th_high_ms",   tmp, g_iniPath);
+        wsprintfW(tmp, L"%d", g_plotMaxMs);   WritePrivateProfileStringW(L"config", L"plot_max_ms",  tmp, g_iniPath);
         WritePrivateProfileStringW(L"config", L"scale", L"hybrid", g_iniPath);
+    }
+    else
+    {
+        // 老配置文件（上一版）没有 plot_max_ms：补写一行，
+        // 否则用户看不到「折线纵轴上限」这个可调项，只能猜默认值从哪来。
+        wchar_t tmp2[8] = L"";
+        GetPrivateProfileStringW(L"config", L"plot_max_ms", L"", tmp2, 8, g_iniPath);
+        if (tmp2[0] == L'\0')
+        {
+            wchar_t tmp[16];
+            wsprintfW(tmp, L"%d", g_plotMaxMs);
+            WritePrivateProfileStringW(L"config", L"plot_max_ms", tmp, g_iniPath);
+        }
     }
 }
 
@@ -316,43 +338,45 @@ static DWORD WINAPI PingThreadProc(LPVOID)
 #define COL_AMBER     RGB(245, 191, 64)
 #define COL_RED       RGB(232, 72, 60)
 
-// 纵轴映射。
+// 纵轴映射（上限 = g_plotMaxMs，默认 400ms）。
 // 0 = linear、1 = sqrt、2 = log、3 = hybrid（默认）
-// hybrid：0 .. th_high 走线性，占底部 40%；th_high .. max_ms 走对数，占上面 60%。
+// hybrid：0 .. th_high 走线性，占底部 40%；th_high .. plot_max_ms 走对数，占上面 60%。
 //   这样 0ms 就落在左下角原点，正常 20~40ms 贴着底边小幅跳动（看得清抖动），
-//   几百毫秒的尖峰仍然明显抬起、超时顶到最上面。
+//   几百毫秒的尖峰仍然明显抬起；超过 plot_max_ms 的一律压到图顶。
 //   纯 log 的毛病：log(26)/log(1001)≈0.47，25ms 会画在半腰，看着像"居中"。
 #define HYBRID_KNEE_CAP 0.40
 
 static int ValueToY(int v, int top, int bottom)
 {
     if (v < 0) v = 0;
-    if (v > g_maxMs) v = g_maxMs;
+    // 超出纵轴上限：先压到上限，越界样本因此落在图顶（颜色由 SevOf 判红）
+    if (v > g_plotMaxMs) v = g_plotMaxMs;
     double t;
-    if (g_scale == 1)      t = sqrt((double)v / (double)g_maxMs);
-    else if (g_scale == 2) t = log(1.0 + (double)v) / log(1.0 + (double)g_maxMs);
+    if (g_scale == 1)      t = sqrt((double)v / (double)g_plotMaxMs);
+    else if (g_scale == 2) t = log(1.0 + (double)v) / log(1.0 + (double)g_plotMaxMs);
     else if (g_scale == 3)
     {
         double knee = (double)g_thHigh;
-        if (knee < 30.0)            knee = 30.0;
-        if (knee > g_maxMs * 0.7)   knee = g_maxMs * 0.7;
+        if (knee < 30.0)               knee = 30.0;
+        if (knee > g_plotMaxMs * 0.7)  knee = g_plotMaxMs * 0.7;
         if ((double)v <= knee)
         {
             t = HYBRID_KNEE_CAP * (double)v / knee;
         }
         else
         {
-            double span = log((double)g_maxMs / knee);
+            double span = log((double)g_plotMaxMs / knee);
             t = HYBRID_KNEE_CAP + (1.0 - HYBRID_KNEE_CAP) *
                 (span > 0 ? log((double)v / knee) / span : 1.0);
         }
     }
-    else                   t = (double)v / (double)g_maxMs;
+    else                   t = (double)v / (double)g_plotMaxMs;
     if (t > 1.0) t = 1.0;
     return bottom - (int)(t * (bottom - top) + 0.5);
 }
 
-// 超时样本按 timeout_ms 取值：既在右端显示具体毫秒数，也画到接近顶端
+// 超时样本按 timeout_ms 取值：既在右端显示具体毫秒数，也画到图顶
+// （timeout_ms 默认 1000 > plot_max_ms 400，因此超时必然压在顶线）
 static int LatToY(int rtt, int top, int bottom)
 {
     return ValueToY(rtt < 0 ? g_timeoutMs : rtt, top, bottom);
@@ -360,9 +384,10 @@ static int LatToY(int rtt, int top, int bottom)
 
 static int SevOf(int rtt)
 {
-    if (rtt < 0) return 2;
-    if (rtt >= g_thHigh) return 2;
-    if (rtt >= g_thLow) return 1;
+    if (rtt < 0)                return 2;      // 超时：红
+    if (rtt > g_plotMaxMs)      return 2;      // 越过纵轴上限：压顶 + 红
+    if (rtt >= g_thHigh)        return 2;
+    if (rtt >= g_thLow)         return 1;
     return 0;
 }
 
@@ -409,6 +434,9 @@ static void DrawSpark(HDC dc, int w, int h)
             int v = buf[first + i].rtt < 0 ? g_timeoutMs : buf[first + i].rtt;
             if (v > vmax) vmax = v;
         }
+        // 「最大」数字与折线纵轴脱钩：仍按真实毫秒数显示，只受 max_ms（默认 1000）封顶。
+        // 折线纵轴缩到 400 之后，800ms 的尖峰仍显示 800，只是画在顶线上。
+        if (vmax > g_maxMs) vmax = g_maxMs;
         g_viewMax = vmax;
 
         // 三支画笔常驻复用：原先每帧 CreatePen + DeleteObject，
