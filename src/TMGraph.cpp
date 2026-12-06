@@ -1,16 +1,17 @@
-// TMGraph.cpp —— TrafficMonitor 延迟折线图叠加窗
+// TMGraph.cpp —— TrafficMonitor 延迟图叠加窗
 // 纯 Win32 API 实现，可被 zig c++ / MinGW-w64 编译为 x64 无控制台程序
 // 编译：在仓库根目录运行 build.ps1；等价命令
 //   zig c++ -target x86_64-windows-gnu -O2 -Wl,--subsystem,windows -o bin/TMGraph.exe src/TMGraph.cpp -lws2_32 -luser32 -lgdi32
 //
 // 行为：
 //   1. 以 100ms（10 次/秒）向目标地址发 ICMP，记录 RTT；
-//   2. 在 TrafficMonitor 皮肤窗口左侧贴边显示折线图，按延迟阈值着色
-//      < 40ms 绿、40~90ms 黄、> 90ms 红；
-//      纵轴上限由 plot_max_ms 决定（默认 200），超过上限的样本一律压到图顶、
-//      以红色呈现；右侧「最大」数字按实测值显示，不设上限（超时样本无实测值，
-//      按当前 timeout_ms 计入）；右下角「延迟」在本次无回包、或 RTT 超过
-//      timeout_show_ms（默认 400）时显示「超时」二字，不再显示毫秒数；
+//   2. 在 TrafficMonitor 皮肤窗口左侧贴边显示延迟图，默认 chart=bar（柱状）：
+//      每根柱子 = 一次往返，柱高 = 该次 RTT，柱色由该点自身判定
+//      < 40ms 绿、40~90ms 黄、> 90ms 红；柱宽与滚动速度由 px_per_sample / bar_width 调整。
+//      纵轴上限由 plot_max_ms 决定（默认 200），超过上限的样本一律压到图顶、以红色呈现；
+//      chart=bar 时可选叠一条纯白趋势线（line_width，默认 2px，0=不画）。
+//      右侧「最大」数字按实测值显示，不设上限（超时样本无实测值，按当前 timeout_ms 计入）；
+//      右下角「延迟」在本次无回包、或 RTT 超过 timeout_show_ms（默认 400）时显示「超时」二字；
 //   3. 把采样写入共享内存 Local\TMGraphPing，供 TMJitter.dll 复用同一份数据。
 
 #define WIN32_LEAN_AND_MEAN
@@ -73,7 +74,10 @@ static wchar_t             g_host[128] = L"223.5.5.5";
 static int                 g_intervalMs = 100;
 static int                 g_timeoutMs = 1000;
 static int                 g_widthUnits = 200;      // 折线区宽度（布局单位）
-static int                 g_pxPerSample = 2;       // 每采样占多少布局单位（决定可见时间窗）
+static int                 g_pxPerSample = 4;       // 每采样占多少布局单位（决定可见时间窗与滚动速度）
+static int                 g_chart = 1;             // 0=折线（三色）1=柱状（默认）
+static int                 g_barWidth = 0;          // 柱宽（布局单位）；0 = 自动填满采样间距
+static int                 g_lineWidth = 0;         // 白色趋势折线线宽；0 = 不画
 static int                 g_plotMaxMs = 200;       // 折线纵轴上限；超出者压到图顶、画红色
 static int                 g_showTimeoutMs = 400;   // 「延迟」块改显 「超时」 二字的阈值
 static int                 g_thLow = 40;
@@ -116,7 +120,9 @@ static void LoadConfig()
     g_intervalMs  = (int)GetPrivateProfileIntW(L"config", L"interval_ms",    100, g_iniPath);
     g_timeoutMs   = (int)GetPrivateProfileIntW(L"config", L"timeout_ms",    1000, g_iniPath);
     g_widthUnits  = (int)GetPrivateProfileIntW(L"config", L"width_units",    200, g_iniPath);
-    g_pxPerSample = (int)GetPrivateProfileIntW(L"config", L"px_per_sample",    2, g_iniPath);
+    g_pxPerSample = (int)GetPrivateProfileIntW(L"config", L"px_per_sample",    4, g_iniPath);
+    g_barWidth    = (int)GetPrivateProfileIntW(L"config", L"bar_width",        0, g_iniPath);
+    g_lineWidth   = (int)GetPrivateProfileIntW(L"config", L"line_width",       0, g_iniPath);
     g_plotMaxMs   = (int)GetPrivateProfileIntW(L"config", L"plot_max_ms",    200, g_iniPath);
     g_showTimeoutMs = (int)GetPrivateProfileIntW(L"config", L"timeout_show_ms", 400, g_iniPath);
     g_thLow       = (int)GetPrivateProfileIntW(L"config", L"th_low_ms",       40, g_iniPath);
@@ -129,6 +135,11 @@ static void LoadConfig()
     else if (lstrcmpiW(scaleStr, L"log") == 0)    g_scale = 2;
     else                                          g_scale = 3;   // hybrid（默认）
 
+    wchar_t chartStr[16] = L"bar";
+    GetPrivateProfileStringW(L"config", L"chart", L"bar", chartStr, 16, g_iniPath);
+    if (lstrcmpiW(chartStr, L"line") == 0)        g_chart = 0;
+    else                                          g_chart = 1;    // bar（默认）
+
     if (g_intervalMs < 100)  g_intervalMs = 100;      // 最快 10 次/秒
     if (g_intervalMs > 2000) g_intervalMs = 2000;
     if (g_timeoutMs < 200)   g_timeoutMs = 200;
@@ -136,7 +147,11 @@ static void LoadConfig()
     if (g_widthUnits < 60)   g_widthUnits = 60;
     if (g_widthUnits > 600)  g_widthUnits = 600;
     if (g_pxPerSample < 1)   g_pxPerSample = 1;
-    if (g_pxPerSample > 8)   g_pxPerSample = 8;
+    if (g_pxPerSample > 16)  g_pxPerSample = 16;
+    if (g_barWidth < 0)      g_barWidth = 0;
+    if (g_barWidth > 32)     g_barWidth = 32;
+    if (g_lineWidth < 0)     g_lineWidth = 0;
+    if (g_lineWidth > 4)     g_lineWidth = 4;
     // 折线纵轴上限：限定在 40..3000 之间（与 timeout_ms 的合法区间一致）
     if (g_plotMaxMs < 40)         g_plotMaxMs = 40;
     if (g_plotMaxMs > 3000)       g_plotMaxMs = 3000;
@@ -161,6 +176,9 @@ static void LoadConfig()
         wsprintfW(tmp, L"%d", g_thHigh);      WritePrivateProfileStringW(L"config", L"th_high_ms",   tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_plotMaxMs);   WritePrivateProfileStringW(L"config", L"plot_max_ms",  tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_showTimeoutMs); WritePrivateProfileStringW(L"config", L"timeout_show_ms", tmp, g_iniPath);
+        wsprintfW(tmp, L"%d", g_barWidth);    WritePrivateProfileStringW(L"config", L"bar_width",   tmp, g_iniPath);
+        wsprintfW(tmp, L"%d", g_lineWidth);   WritePrivateProfileStringW(L"config", L"line_width",  tmp, g_iniPath);
+        WritePrivateProfileStringW(L"config", L"chart", L"bar", g_iniPath);
         WritePrivateProfileStringW(L"config", L"scale", L"hybrid", g_iniPath);
     }
     else
@@ -174,6 +192,20 @@ static void LoadConfig()
             wchar_t tmp[16];
             wsprintfW(tmp, L"%d", g_plotMaxMs);
             WritePrivateProfileStringW(L"config", L"plot_max_ms", tmp, g_iniPath);
+        }
+
+        // 老配置没有 chart / bar_width / line_width：补写，让用户看得见可调项
+        wchar_t tmp3[16] = L"";
+        GetPrivateProfileStringW(L"config", L"chart", L"", tmp3, 16, g_iniPath);
+        if (tmp3[0] == L'\0')
+        {
+            wchar_t cw[8] = L"bar";
+            wchar_t wi[16];
+            WritePrivateProfileStringW(L"config", L"chart", cw, g_iniPath);
+            wsprintfW(wi, L"%d", g_barWidth);
+            WritePrivateProfileStringW(L"config", L"bar_width", wi, g_iniPath);
+            wsprintfW(wi, L"%d", g_lineWidth);
+            WritePrivateProfileStringW(L"config", L"line_width", wi, g_iniPath);
         }
     }
 }
@@ -395,21 +427,51 @@ static int SevOf(int rtt)
     return 0;
 }
 
+// 颜色索引：0=绿 1=黄 2=红 3=白（趋势线）
+enum { CI_GREEN = 0, CI_AMBER = 1, CI_RED = 2, CI_WHITE = 3 };
+static const COLORREF kChartColor[4] = { COL_GREEN, COL_AMBER, COL_RED, RGB(255, 255, 255) };
+
+// 按「颜色 + 线宽」缓存画笔与画刷：整帧复用、进程生命周期内不删除。
+// 旧版每帧 CreatePen + DeleteObject，而最后选入 DC 的那支在删除时仍处于选中状态，
+// 删除失败 → 每帧泄漏 1 个 GDI 对象（10 Hz 约 9 个/秒），四十分钟可耗尽 10000 配额，
+// 导致整个桌面停止刷新。这里改为按需创建一次后长期持有，数量恒定（≤ 4 组）。
+static HPEN GetCachedPen(int ci, int width)
+{
+    static HPEN s_pen[4][5] = {};
+    if (ci < 0) ci = 0;
+    if (ci > 3) ci = 3;
+    if (width < 1) width = 1;
+    if (width > 4) width = 4;
+    HPEN& p = s_pen[ci][width];
+    if (!p) p = CreatePen(PS_SOLID, width, kChartColor[ci]);
+    return p;
+}
+
+static HBRUSH GetCachedBrush(int ci)
+{
+    static HBRUSH s_br[3] = {};
+    if (ci < 0) ci = 0;
+    if (ci > 2) ci = 2;
+    if (!s_br[ci]) s_br[ci] = CreateSolidBrush(kChartColor[ci]);
+    return s_br[ci];
+}
+
 static void DrawSpark(HDC dc, int w, int h)
 {
     int top = 4, bottom = h - 4;
     if (bottom - top < 8) { top = 1; bottom = h - 2; }
 
-    // 阈值参考线
-    HPEN grid = CreatePen(PS_SOLID, 1, COL_GRID);
-    HGDIOBJ oldPen = SelectObject(dc, grid);
+    // 阈值参考线（画笔常驻复用，避免每帧 Create/Delete）
+    static HPEN s_gridPen = nullptr;
+    if (!s_gridPen) s_gridPen = CreatePen(PS_SOLID, 1, COL_GRID);
+    HGDIOBJ oldPen = s_gridPen ? SelectObject(dc, s_gridPen) : nullptr;
     int gy[2] = {LatToY(g_thLow, top, bottom), LatToY(g_thHigh, top, bottom)};
     for (int i = 0; i < 2; i++)
     {
         MoveToEx(dc, 3, gy[i], nullptr);
         LineTo(dc, w - 4, gy[i]);
     }
-    DeleteObject(SelectObject(dc, oldPen));
+    if (oldPen) SelectObject(dc, oldPen);
 
     // 采样快照
     g_viewMax = -1;
@@ -447,63 +509,89 @@ static void DrawSpark(HDC dc, int w, int h)
         // （1000 只是 timeout_ms 的默认值，不再是硬编码的上限）。
         g_viewMax = vmax;
 
-        // 三支画笔常驻复用：原先每帧 CreatePen + DeleteObject，
-        // 而最后选入 DC 的那支在 DeleteObject 时仍处于选中状态，
-        // 删除会失败 —— 每帧泄漏 1 个 GDI 对象，10 Hz 下约 9 个/秒，
-        // 四十分钟即可耗尽 10000 个 GDI 句柄配额，导致整个桌面停止刷新（卡死）。
-        static HPEN s_pen[3] = {nullptr, nullptr, nullptr};
-        if (!s_pen[0])
+        // ---- 柱宽与布局 ----
+        // 每根柱子中心的水平间距 = px_per_sample（布局单位）× 该窗口的像素/单位。
+        // 调大 px_per_sample：柱子更宽、同样宽度内点数更少 → 每点滚动位移更大（看着更快）。
+        int bw = 1;
+        if (g_chart == 1)
         {
-            // 线宽 1：原先用 2，与 1px 的样本间距叠加后相邻段互相覆盖，折线糊成色带
-            s_pen[0] = CreatePen(PS_SOLID, 1, COL_GREEN);
-            s_pen[1] = CreatePen(PS_SOLID, 1, COL_AMBER);
-            s_pen[2] = CreatePen(PS_SOLID, 1, COL_RED);
-        }
-        HGDIOBJ oldSparkPen = SelectObject(dc, s_pen[0]);
-
-        int px = 0, py = 0, psev = 0;
-        for (int i = 0; i < vis; i++)
-        {
-            const TMPingSample& s = buf[first + i];
-            int x = w - 4 - (int)((vis - 1 - i) * step + 0.5);
-            int y = LatToY(s.rtt, top, bottom);
-            int sev = SevOf(s.rtt);
-            if (i == 0)
-            {
-                px = x; py = y; psev = sev;
-                continue;
-            }
-            int segSev = (sev > psev) ? sev : psev;
-            SelectObject(dc, s_pen[segSev]);
-            MoveToEx(dc, px, py, nullptr);
-            LineTo(dc, x, y);
-            px = x; py = y; psev = sev;
+            if (g_barWidth > 0) bw = (int)((double)g_barWidth * unitPx + 0.5);
+            else                bw = (int)(step - 1.0);       // 自动：填满间距、留 1px 缝
+            if (bw < 1)         bw = 1;
+            int maxBw = (int)(step + 0.5);                    // 不允许柱子互相压盖
+            if (maxBw < 1)      maxBw = 1;
+            if (bw > maxBw)     bw = maxBw;
         }
 
-        // 最新点标记
-        COLORREF dotColor = (psev == 2) ? COL_RED : ((psev == 1) ? COL_AMBER : COL_GREEN);
-        static HBRUSH s_dotBrush = nullptr;
-        static COLORREF s_dotColor = 0xFFFFFFFF;
-        if (!s_dotBrush || s_dotColor != dotColor)
+        // ---- 柱状图：一个采样一根柱，从底边向上，颜色按该采样自身的延迟等级 ----
+        // 柱子的高度 = 该次往返延迟（纵轴映射同折线）；颜色由单点决定，
+        // 因此不再出现折线那种「上升沿红、下降沿有时黄」的混色台阶。
+        if (g_chart == 1)
         {
-            HBRUSH nb = CreateSolidBrush(dotColor);
-            if (nb)
+            for (int i = 0; i < vis; i++)
             {
-                if (s_dotBrush) DeleteObject(s_dotBrush);
-                s_dotBrush = nb;
-                s_dotColor = dotColor;
+                const TMPingSample& s = buf[first + i];
+                int x  = w - 4 - (int)((vis - 1 - i) * step + 0.5);
+                int y  = LatToY(s.rtt, top, bottom);
+                if (y >= bottom) y = bottom - 1;    // 0ms 也留 1px，柱子不会整根消失
+                int x0 = x - bw / 2;
+                RECT r = { x0, y, x0 + bw, bottom };
+                HBRUSH br = GetCachedBrush(SevOf(s.rtt));
+                if (br) FillRect(dc, &r, br);
             }
         }
-        if (s_dotBrush)
+
+        // ---- 趋势折线 ----
+        // 柱状模式下统一纯白：线段颜色不再按「两端取更严重者」混合。
+        // 旧逻辑 segSev = max(前点, 后点) 正是你看到的「蹦上去整段红、降下来有时黄」的原因：
+        // 红→绿的过渡段被判为红，而 红→黄→绿 的中间一段被判为黄。
+        //
+        // 白线整体上移 ceil(线宽/2)：让线「骑」在柱顶之上而不是糊住柱顶。
+        // 低延迟柱只有 3~6px 高，2px 线若压在柱顶，柱子就被砍掉一半、看着像加了白色帽檐。
+        if (g_lineWidth > 0 && vis > 1)
         {
-            RECT lr = {px - 2, py - 2, px + 2, py + 3};
-            FillRect(dc, &lr, s_dotBrush);
+            int lineOff = (g_chart == 1) ? ((g_lineWidth + 1) / 2) : 0;
+            int  startCi = (g_chart == 1) ? CI_WHITE : CI_GREEN;
+            HPEN startPen = GetCachedPen(startCi, g_lineWidth);
+            HGDIOBJ oldLinePen = startPen ? SelectObject(dc, startPen) : nullptr;
+            int curCi = startCi;
+
+            int px = 0, py = 0, psev = 0;
+            for (int i = 0; i < vis; i++)
+            {
+                const TMPingSample& s = buf[first + i];
+                int x = w - 4 - (int)((vis - 1 - i) * step + 0.5);
+                int y = LatToY(s.rtt, top, bottom);
+                int ly = y - lineOff;
+                if (ly < top) ly = top;
+                int sev = SevOf(s.rtt);
+                if (i == 0) { px = x; py = ly; psev = sev; continue; }
+
+                int useCi = (g_chart == 1) ? CI_WHITE : ((sev > psev) ? sev : psev);
+                if (useCi != curCi)
+                {
+                    HPEN np = GetCachedPen(useCi, g_lineWidth);
+                    if (np) { SelectObject(dc, np); curCi = useCi; }
+                }
+                MoveToEx(dc, px, py, nullptr);
+                LineTo(dc, x, ly);
+                px = x; py = ly; psev = sev;
+            }
+            if (oldLinePen) SelectObject(dc, oldLinePen);
         }
 
-        // 退出前把画笔解选，DC 与画笔不再互相持有
-        SelectObject(dc, oldSparkPen);
+        // 折线模式下的最新点标记（柱状模式由柱本身表示，无需额外方块）
+        if (g_chart == 0 && vis > 0)
+        {
+            int px = w - 4, py = LatToY(buf[first + vis - 1].rtt, top, bottom);
+            HBRUSH dot = GetCachedBrush(SevOf(buf[first + vis - 1].rtt));
+            if (dot)
+            {
+                RECT lr = { px - 2, py - 2, px + 2, py + 3 };
+                FillRect(dc, &lr, dot);
+            }
+        }
     }
-
 }
 
 // ---------------------------------------------------------------------------
