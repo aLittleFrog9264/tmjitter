@@ -7,7 +7,7 @@
 //   1. 以 100ms（10 次/秒）向目标地址发 ICMP，记录 RTT；
 //   2. 在 TrafficMonitor 皮肤窗口左侧贴边显示折线图，按延迟阈值着色
 //      < 40ms 绿、40~90ms 黄、> 90ms 红；
-//      纵轴上限由 plot_max_ms 决定（默认 400），超过上限的样本一律压到图顶、
+//      纵轴上限由 plot_max_ms 决定（默认 300），超过上限的样本一律压到图顶、
 //      以红色呈现；右侧「最大」数字仍按真实值显示（口径受 max_ms / timeout_ms 约束）；
 //   3. 把采样写入共享内存 Local\TMGraphPing，供 TMJitter.dll 复用同一份数据。
 
@@ -73,7 +73,7 @@ static int                 g_timeoutMs = 1000;
 static int                 g_widthUnits = 200;      // 折线区宽度（布局单位）
 static int                 g_pxPerSample = 2;       // 每个采样占多少布局单位
 static int                 g_maxMs = 1000;          // 「最大」数字的计量上限（与折线纵轴无关）
-static int                 g_plotMaxMs = 400;       // 折线纵轴上限；超出者压到图顶、画红色
+static int                 g_plotMaxMs = 300;       // 折线纵轴上限；超出者压到图顶、画红色
 static int                 g_thLow = 40;
 static int                 g_thHigh = 90;
 static int                 g_scale = 3;            // 0=线性 1=平方根 2=对数 3=混合（默认；0 在左下角，低延迟贴底）
@@ -116,7 +116,7 @@ static void LoadConfig()
     g_widthUnits  = (int)GetPrivateProfileIntW(L"config", L"width_units",    200, g_iniPath);
     g_pxPerSample = (int)GetPrivateProfileIntW(L"config", L"px_per_sample",    2, g_iniPath);
     g_maxMs       = (int)GetPrivateProfileIntW(L"config", L"max_ms",        1000, g_iniPath);
-    g_plotMaxMs   = (int)GetPrivateProfileIntW(L"config", L"plot_max_ms",    400, g_iniPath);
+    g_plotMaxMs   = (int)GetPrivateProfileIntW(L"config", L"plot_max_ms",    300, g_iniPath);
     g_thLow       = (int)GetPrivateProfileIntW(L"config", L"th_low_ms",       40, g_iniPath);
     g_thHigh      = (int)GetPrivateProfileIntW(L"config", L"th_high_ms",      90, g_iniPath);
 
@@ -338,7 +338,7 @@ static DWORD WINAPI PingThreadProc(LPVOID)
 #define COL_AMBER     RGB(245, 191, 64)
 #define COL_RED       RGB(232, 72, 60)
 
-// 纵轴映射（上限 = g_plotMaxMs，默认 400ms）。
+// 纵轴映射（上限 = g_plotMaxMs，默认 300ms）。
 // 0 = linear、1 = sqrt、2 = log、3 = hybrid（默认）
 // hybrid：0 .. th_high 走线性，占底部 40%；th_high .. plot_max_ms 走对数，占上面 60%。
 //   这样 0ms 就落在左下角原点，正常 20~40ms 贴着底边小幅跳动（看得清抖动），
@@ -376,7 +376,7 @@ static int ValueToY(int v, int top, int bottom)
 }
 
 // 超时样本按 timeout_ms 取值：既在右端显示具体毫秒数，也画到图顶
-// （timeout_ms 默认 1000 > plot_max_ms 400，因此超时必然压在顶线）
+// （timeout_ms 默认 1000 > plot_max_ms 300，因此超时必然压在顶线）
 static int LatToY(int rtt, int top, int bottom)
 {
     return ValueToY(rtt < 0 ? g_timeoutMs : rtt, top, bottom);
@@ -435,7 +435,7 @@ static void DrawSpark(HDC dc, int w, int h)
             if (v > vmax) vmax = v;
         }
         // 「最大」数字与折线纵轴脱钩：仍按真实毫秒数显示，只受 max_ms（默认 1000）封顶。
-        // 折线纵轴缩到 400 之后，800ms 的尖峰仍显示 800，只是画在顶线上。
+        // 折线纵轴缩到 300 之后，800ms 的尖峰仍显示 800，只是画在顶线上。
         if (vmax > g_maxMs) vmax = g_maxMs;
         g_viewMax = vmax;
 
