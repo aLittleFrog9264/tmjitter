@@ -8,7 +8,8 @@
 //   2. 在 TrafficMonitor 皮肤窗口左侧贴边显示折线图，按延迟阈值着色
 //      < 40ms 绿、40~90ms 黄、> 90ms 红；
 //      纵轴上限由 plot_max_ms 决定（默认 300），超过上限的样本一律压到图顶、
-//      以红色呈现；右侧「最大」数字仍按真实值显示（口径受 max_ms / timeout_ms 约束）；
+//      以红色呈现；右侧「最大」数字按实测值显示，不设上限（超时样本无实测值，
+//      按当前 timeout_ms 计入）；
 //   3. 把采样写入共享内存 Local\TMGraphPing，供 TMJitter.dll 复用同一份数据。
 
 #define WIN32_LEAN_AND_MEAN
@@ -72,7 +73,6 @@ static int                 g_intervalMs = 100;
 static int                 g_timeoutMs = 1000;
 static int                 g_widthUnits = 200;      // 折线区宽度（布局单位）
 static int                 g_pxPerSample = 2;       // 每个采样占多少布局单位
-static int                 g_maxMs = 1000;          // 「最大」数字的计量上限（与折线纵轴无关）
 static int                 g_plotMaxMs = 300;       // 折线纵轴上限；超出者压到图顶、画红色
 static int                 g_thLow = 40;
 static int                 g_thHigh = 90;
@@ -115,7 +115,6 @@ static void LoadConfig()
     g_timeoutMs   = (int)GetPrivateProfileIntW(L"config", L"timeout_ms",    1000, g_iniPath);
     g_widthUnits  = (int)GetPrivateProfileIntW(L"config", L"width_units",    200, g_iniPath);
     g_pxPerSample = (int)GetPrivateProfileIntW(L"config", L"px_per_sample",    2, g_iniPath);
-    g_maxMs       = (int)GetPrivateProfileIntW(L"config", L"max_ms",        1000, g_iniPath);
     g_plotMaxMs   = (int)GetPrivateProfileIntW(L"config", L"plot_max_ms",    300, g_iniPath);
     g_thLow       = (int)GetPrivateProfileIntW(L"config", L"th_low_ms",       40, g_iniPath);
     g_thHigh      = (int)GetPrivateProfileIntW(L"config", L"th_high_ms",      90, g_iniPath);
@@ -135,11 +134,9 @@ static void LoadConfig()
     if (g_widthUnits > 600)  g_widthUnits = 600;
     if (g_pxPerSample < 1)   g_pxPerSample = 1;
     if (g_pxPerSample > 8)   g_pxPerSample = 8;
-    if (g_maxMs < 40)        g_maxMs = 40;
-    if (g_maxMs > 3000)      g_maxMs = 3000;
-    // 折线纵轴上限：不得低于 40ms，也不得超过「最大」的计量上限（否则顶部没有意义）
+    // 折线纵轴上限：限定在 40..3000 之间（与 timeout_ms 的合法区间一致）
     if (g_plotMaxMs < 40)         g_plotMaxMs = 40;
-    if (g_plotMaxMs > g_maxMs)    g_plotMaxMs = g_maxMs;
+    if (g_plotMaxMs > 3000)       g_plotMaxMs = 3000;
     if (g_thHigh >= g_plotMaxMs)  g_thHigh = g_plotMaxMs - 10;
     if (g_thHigh <= g_thLow)      g_thHigh = g_thLow + 10;
 
@@ -153,7 +150,6 @@ static void LoadConfig()
         wsprintfW(tmp, L"%d", g_timeoutMs);   WritePrivateProfileStringW(L"config", L"timeout_ms",   tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_widthUnits);  WritePrivateProfileStringW(L"config", L"width_units",  tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_pxPerSample); WritePrivateProfileStringW(L"config", L"px_per_sample", tmp, g_iniPath);
-        wsprintfW(tmp, L"%d", g_maxMs);       WritePrivateProfileStringW(L"config", L"max_ms",       tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_thLow);       WritePrivateProfileStringW(L"config", L"th_low_ms",    tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_thHigh);      WritePrivateProfileStringW(L"config", L"th_high_ms",   tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_plotMaxMs);   WritePrivateProfileStringW(L"config", L"plot_max_ms",  tmp, g_iniPath);
@@ -434,9 +430,9 @@ static void DrawSpark(HDC dc, int w, int h)
             int v = buf[first + i].rtt < 0 ? g_timeoutMs : buf[first + i].rtt;
             if (v > vmax) vmax = v;
         }
-        // 「最大」数字与折线纵轴脱钩：仍按真实毫秒数显示，只受 max_ms（默认 1000）封顶。
-        // 折线纵轴缩到 300 之后，800ms 的尖峰仍显示 800，只是画在顶线上。
-        if (vmax > g_maxMs) vmax = g_maxMs;
+        // 「最大」不再有任何上限：直接显示窗口内的实测最大值。
+        // 超时样本没有实测 RTT，按当前 timeout_ms 计入——所以断网时「最大」会停在超时阈值
+        // （1000 只是 timeout_ms 的默认值，不再是硬编码的上限）。
         g_viewMax = vmax;
 
         // 三支画笔常驻复用：原先每帧 CreatePen + DeleteObject，
