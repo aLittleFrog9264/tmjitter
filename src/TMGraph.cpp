@@ -7,9 +7,10 @@
 //   1. 以 100ms（10 次/秒）向目标地址发 ICMP，记录 RTT；
 //   2. 在 TrafficMonitor 皮肤窗口左侧贴边显示折线图，按延迟阈值着色
 //      < 40ms 绿、40~90ms 黄、> 90ms 红；
-//      纵轴上限由 plot_max_ms 决定（默认 300），超过上限的样本一律压到图顶、
+//      纵轴上限由 plot_max_ms 决定（默认 200），超过上限的样本一律压到图顶、
 //      以红色呈现；右侧「最大」数字按实测值显示，不设上限（超时样本无实测值，
-//      按当前 timeout_ms 计入）；
+//      按当前 timeout_ms 计入）；右下角「延迟」在本次无回包、或 RTT 超过
+//      timeout_show_ms（默认 400）时显示「超时」二字，不再显示毫秒数；
 //   3. 把采样写入共享内存 Local\TMGraphPing，供 TMJitter.dll 复用同一份数据。
 
 #define WIN32_LEAN_AND_MEAN
@@ -73,7 +74,8 @@ static int                 g_intervalMs = 100;
 static int                 g_timeoutMs = 1000;
 static int                 g_widthUnits = 200;      // 折线区宽度（布局单位）
 static int                 g_pxPerSample = 2;       // 每个采样占多少布局单位
-static int                 g_plotMaxMs = 300;       // 折线纵轴上限；超出者压到图顶、画红色
+static int                 g_plotMaxMs = 200;       // 折线纵轴上限；超出者压到图顶、画红色
+static int                 g_showTimeoutMs = 400;   // 「延迟」块改显 「超时」 二字的阈值
 static int                 g_thLow = 40;
 static int                 g_thHigh = 90;
 static int                 g_scale = 3;            // 0=线性 1=平方根 2=对数 3=混合（默认；0 在左下角，低延迟贴底）
@@ -115,7 +117,8 @@ static void LoadConfig()
     g_timeoutMs   = (int)GetPrivateProfileIntW(L"config", L"timeout_ms",    1000, g_iniPath);
     g_widthUnits  = (int)GetPrivateProfileIntW(L"config", L"width_units",    200, g_iniPath);
     g_pxPerSample = (int)GetPrivateProfileIntW(L"config", L"px_per_sample",    2, g_iniPath);
-    g_plotMaxMs   = (int)GetPrivateProfileIntW(L"config", L"plot_max_ms",    300, g_iniPath);
+    g_plotMaxMs   = (int)GetPrivateProfileIntW(L"config", L"plot_max_ms",    200, g_iniPath);
+    g_showTimeoutMs = (int)GetPrivateProfileIntW(L"config", L"timeout_show_ms", 400, g_iniPath);
     g_thLow       = (int)GetPrivateProfileIntW(L"config", L"th_low_ms",       40, g_iniPath);
     g_thHigh      = (int)GetPrivateProfileIntW(L"config", L"th_high_ms",      90, g_iniPath);
 
@@ -137,6 +140,10 @@ static void LoadConfig()
     // 折线纵轴上限：限定在 40..3000 之间（与 timeout_ms 的合法区间一致）
     if (g_plotMaxMs < 40)         g_plotMaxMs = 40;
     if (g_plotMaxMs > 3000)       g_plotMaxMs = 3000;
+    // 「超时」显示阈值：不得低于 40ms，也不得超过 timeout_ms
+    // （超过 timeout_ms 没有意义——真超时的样本本来就已被判为无回包）
+    if (g_showTimeoutMs < 40)             g_showTimeoutMs = 40;
+    if (g_showTimeoutMs > g_timeoutMs)    g_showTimeoutMs = g_timeoutMs;
     if (g_thHigh >= g_plotMaxMs)  g_thHigh = g_plotMaxMs - 10;
     if (g_thHigh <= g_thLow)      g_thHigh = g_thLow + 10;
 
@@ -153,6 +160,7 @@ static void LoadConfig()
         wsprintfW(tmp, L"%d", g_thLow);       WritePrivateProfileStringW(L"config", L"th_low_ms",    tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_thHigh);      WritePrivateProfileStringW(L"config", L"th_high_ms",   tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_plotMaxMs);   WritePrivateProfileStringW(L"config", L"plot_max_ms",  tmp, g_iniPath);
+        wsprintfW(tmp, L"%d", g_showTimeoutMs); WritePrivateProfileStringW(L"config", L"timeout_show_ms", tmp, g_iniPath);
         WritePrivateProfileStringW(L"config", L"scale", L"hybrid", g_iniPath);
     }
     else
@@ -334,11 +342,11 @@ static DWORD WINAPI PingThreadProc(LPVOID)
 #define COL_AMBER     RGB(245, 191, 64)
 #define COL_RED       RGB(232, 72, 60)
 
-// 纵轴映射（上限 = g_plotMaxMs，默认 300ms）。
+// 纵轴映射（上限 = g_plotMaxMs，默认 200ms）。
 // 0 = linear、1 = sqrt、2 = log、3 = hybrid（默认）
 // hybrid：0 .. th_high 走线性，占底部 40%；th_high .. plot_max_ms 走对数，占上面 60%。
 //   这样 0ms 就落在左下角原点，正常 20~40ms 贴着底边小幅跳动（看得清抖动），
-//   几百毫秒的尖峰仍然明显抬起；超过 plot_max_ms 的一律压到图顶。
+//   上百毫秒的尖峰仍然明显抬起；超过 plot_max_ms 的一律压到图顶。
 //   纯 log 的毛病：log(26)/log(1001)≈0.47，25ms 会画在半腰，看着像"居中"。
 #define HYBRID_KNEE_CAP 0.40
 
@@ -371,8 +379,8 @@ static int ValueToY(int v, int top, int bottom)
     return bottom - (int)(t * (bottom - top) + 0.5);
 }
 
-// 超时样本按 timeout_ms 取值：既在右端显示具体毫秒数，也画到图顶
-// （timeout_ms 默认 1000 > plot_max_ms 300，因此超时必然压在顶线）
+// 无回包样本按 timeout_ms 取值：既在右端显示具体毫秒数，也画到图顶
+// （timeout_ms 默认 1000 > plot_max_ms 200，因此必然压在顶线）
 static int LatToY(int rtt, int top, int bottom)
 {
     return ValueToY(rtt < 0 ? g_timeoutMs : rtt, top, bottom);
@@ -558,7 +566,8 @@ static void DrawCellText(HDC dc, int x0, int x1, int h,
     SelectObject(dc, old);
 }
 
-// 当前延迟（最新一个采样；超时按 timeout_ms 计）与对应颜色
+// 最新一个采样的 RTT 原值：-1 表示该次 ping 无回包（真超时）。
+// 注意「无数据」与「超时」都是 -1，调用方需用 g_total 区分。
 static int LatestLatency()
 {
     if (g_total <= 0) return -1;
@@ -566,7 +575,7 @@ static int LatestLatency()
     int idx = ((int)g_head - 1 + TMPING_MAX_SAMPLES) % TMPING_MAX_SAMPLES;
     int rtt = g_ring[idx].rtt;
     LeaveCriticalSection(&g_cs);
-    return rtt < 0 ? g_timeoutMs : rtt;
+    return rtt;
 }
 
 static void DrawPanel(HDC dc, int w, int h)
@@ -623,13 +632,29 @@ static void DrawLatencyCell(HDC dc, int w, int h)
     FillRect(dc, &all, bg);
     DeleteObject(bg);
 
+    // 三种状态：无数据「--」/ 超时「超时」（无回包，或 RTT 超过 timeout_show_ms）/ 正常数字
+    bool hasData = (g_total > 0);
     int lat = LatestLatency();
     wchar_t buf[24];
-    if (lat < 0) lstrcpyW(buf, L"--");
-    else         wsprintfW(buf, L"%d", lat);
+    COLORREF col;
+    if (!hasData)
+    {
+        lstrcpyW(buf, L"--");
+        col = SevColor(0);
+    }
+    else if (lat < 0 || lat > g_showTimeoutMs)
+    {
+        lstrcpyW(buf, L"超时");
+        col = COL_V_RED;
+    }
+    else
+    {
+        wsprintfW(buf, L"%d", lat);
+        col = SevColor(SevOf(lat));
+    }
 
     int pad = (int)(h * 0.045 + 0.5);
-    DrawCellText(dc, 0, w, h, L"延迟", buf, SevColor(SevOf(lat)), pad);
+    DrawCellText(dc, 0, w, h, L"延迟", buf, col, pad);
 }
 
 // ---------------------------------------------------------------------------
@@ -996,24 +1021,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 // ---------------------------------------------------------------------------
 // 截图自检模式：TMGraph.exe --snapshot out.bmp
 // ---------------------------------------------------------------------------
-static void SnapshotMode(const wchar_t* path)
-{
-    ULONGLONG t = GetTickCount64();
-    for (int i = 0; i < 96; i++)
-    {
-        int rtt;
-        if (i < 30)       rtt = 18 + (i % 6);
-        else if (i < 50)  rtt = 30 + (i % 18);
-        else if (i < 60)  rtt = 55 + (i % 25);
-        else if (i < 70)  rtt = 120 + (i % 90);
-        else if (i < 78)  rtt = 260 + (i % 240);
-        else if (i < 84)  rtt = 900;
-        else              rtt = 22 + (i % 8);
-        if (i == 74) rtt = -1;      // 超时：按 timeout_ms 显示
-        PushSample(t + i * 100, rtt);
-    }
+// 把一块自绘内容存成 32 位 BMP：fn 负责往 dc 上画
+typedef void (*RenderFn)(HDC, int, int);
 
-    int w = 300, h = 61;        // 200×41 布局单位 @150%
+static void SaveSurface(const wchar_t* path, int w, int h, RenderFn fn)
+{
     BITMAPINFO bi;
     memset(&bi, 0, sizeof(bi));
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -1028,7 +1040,7 @@ static void SnapshotMode(const wchar_t* path)
     void* bits = nullptr;
     HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
     HGDIOBJ old = SelectObject(dc, bmp);
-    DrawPanel(dc, w, h);
+    fn(dc, w, h);
     SelectObject(dc, old);
 
     BITMAPFILEHEADER bf;
@@ -1049,6 +1061,38 @@ static void SnapshotMode(const wchar_t* path)
     DeleteObject(bmp);
     DeleteDC(dc);
     ReleaseDC(nullptr, screen);
+}
+
+static void SnapshotMode(const wchar_t* path)
+{
+    ULONGLONG t = GetTickCount64();
+    for (int i = 0; i < 96; i++)
+    {
+        int rtt;
+        if (i < 30)       rtt = 18 + (i % 6);
+        else if (i < 50)  rtt = 30 + (i % 18);
+        else if (i < 60)  rtt = 55 + (i % 25);
+        else if (i < 70)  rtt = 120 + (i % 90);
+        else if (i < 78)  rtt = 260 + (i % 240);
+        else if (i < 84)  rtt = 900;
+        else              rtt = 22 + (i % 8);
+        if (i == 74) rtt = -1;      // 无回包：折线压顶，延迟块也应显示「超时」
+        if (i == 95) rtt = 430;     // 有回包但超过 timeout_show_ms：延迟块显示「超时」
+        PushSample(t + i * 100, rtt);
+    }
+
+    int w = 300, h = 61;        // 200×41 布局单位 @150%
+    SaveSurface(path, w, h, DrawPanel);
+
+    // 额外输出「延迟」块（42×41 布局单位 @150% = 63×61），
+    // 用于核对「超时」二字在该宽度下是否被裁切
+    wchar_t cp[MAX_PATH];
+    lstrcpyW(cp, path);
+    wchar_t* dot = wcsrchr(cp, L'.');
+    const wchar_t* bs = wcsrchr(cp, L'\\');
+    if (dot && (!bs || dot > bs)) lstrcpyW(dot, L"-cell.bmp");
+    else                          lstrcatW(cp, L"-cell.bmp");
+    SaveSurface(cp, 63, 61, DrawLatencyCell);
 }
 
 // ---------------------------------------------------------------------------
