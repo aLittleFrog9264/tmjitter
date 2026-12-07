@@ -1,5 +1,5 @@
 ﻿# make-release.ps1 —— 生成可上传到 Gitee/GitHub Release 的组件包
-# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.4.0
+# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.6.0
 #       加 -SkipBuild 可跳过编译，直接用 bin\ 现有产物打包
 #
 # 产物：dist\TMJitter_<版本>.zip   +  同目录下 .sha256 校验文件
@@ -16,7 +16,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $bin  = Join-Path $root 'bin'
 $dist = Join-Path $root 'dist'
 
-if (-not $Version) { $Version = 'v0.5.0' }
+if (-not $Version) { $Version = 'v0.6.0' }
 
 if (-not $SkipBuild) {
     Write-Host "[1/4] build" -ForegroundColor Cyan

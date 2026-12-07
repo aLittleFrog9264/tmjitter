@@ -41,8 +41,10 @@
 
 ![运行效果](docs/p_hover.png)
 
-> 上图：左侧为 10 Hz ICMP 延迟采样（<40 ms 绿 / 40–90 ms 黄 / >90 ms 红），右侧浅蓝块为「最大 RTT」与「当前延迟」；
+> 上图：左侧为延迟柱状采样（<40 ms 绿 / 40–90 ms 黄 / >90 ms 红），右侧浅蓝块为「最大」与「延迟」；
 > 鼠标悬停在皮肤任意位置时，TrafficMonitor 自带的信息弹窗依然会浮在上述内容之上。
+> 该图截于 v0.4.x：右侧「最大」当时直接显示实测 479 ms，**v0.5.0 起按饱和规则显示为 `400+`**，
+> 「延迟」25 这类未越过阈值的仍给具体毫秒数，详见第 5 节。
 
 ---
 
@@ -51,9 +53,10 @@
 本仓库**只提供组件**，不包含 TrafficMonitor 本体——请先装
 [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor/releases)（V1.86 x64 便携版及以上）。
 
-- 想直接用：到 [Releases](../../releases) 下载 `TMJitter_v*.zip`，解压后按包内 `安装说明.txt` 复制 6 个文件；
+- 想直接用：到 [Releases](../../releases) 下载 `TMJitter_v*.zip`，解压后按包内 `安装说明.txt` 复制 7 个文件
+  （`TMGraph.exe`、`TMGraph.ini`、`plugins\` 2 个、`skins\` 3 个）；
 - 想自己编译：`pip install ziglang` 后运行 `build.ps1`，详见第 3 节；
-- 想自己出包：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.5.0`，
+- 想自己出包：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.6.0`，
   产物在 `dist\`（zip + sha256）。
 
 包内 `scripts\` 下的两个 `.bat` / `.ps1` 按作者本机路径（`D:\TrafficMonitor_V1.86_x64\TrafficMonitor`）写死，
@@ -64,7 +67,7 @@
 | 文件 | 作用 |
 | --- | --- |
 | `bin/TMJitter.dll` | TrafficMonitor 插件。向皮肤提供 `TMPING`（延迟）、`TMJITTER`（抖动）、`TMLOSS`（丢包率）三个可映射项目 |
-| `bin/TMGraph.exe` | 叠加层窗口。10 Hz ICMP 采样 + 绘制柱状图 / 折线与数字，贴靠在皮肤左侧，鼠标穿透 |
+| `bin/TMGraph.exe` | 叠加层窗口。ICMP 采样（名义 100 ms 一拍，实际节拍见第 2 节）+ 绘制柱状图 / 折线与数字，贴靠在皮肤左侧，鼠标穿透 |
 | `skin/` | 双层皮肤 `皮肤11-抖动`：200×82 逻辑单位，上层留给折线图，下层保留网速 / CPU / 内存 |
 | `bin/TMTest.exe` | 离线自检：加载 DLL、模拟主程序调用、打印各项目数值 |
 | `scripts/` | 部署与重启脚本（需管理员权限） |
@@ -75,7 +78,12 @@
 
 TrafficMonitor 的皮肤（`skin.xml`）只能按布局贴文本项，**不能画线、不能给数字单独着色**。因此折线图必须由独立窗口重绘：
 
-1. `TMGraph.exe` 每 100 ms（10 次/秒）向目标地址发一次 ICMP，记录 RTT；
+1. `TMGraph.exe` 以 `interval_ms`（默认 100 ms）为间隔、**同步**向目标地址发 ICMP：
+   必须等回包或等满 `timeout_ms` 才推下一拍，记录 RTT。
+   因此**实际节拍 = `max(interval_ms, RTT)`**——RTT 高于间隔时采样率降到 `1000 / RTT` Hz
+   （500 ms 延迟约 2 次/秒），图上表现为「停一下、整屏跳一格」。
+   **这个「顿」是刻意保留的**：横向推进速度本身就是回包速率的可视化，不做平滑、不补帧、不并发发包。
+   代价是可见窗的**时间跨度**并非固定，而是随 RTT 变化（见第 5 节的样本数说明）；
 2. 采样写入共享内存 `Local\TMGraphPing`，插件 `TMJitter.dll` 读取同一份数据，
    对外提供延迟 / 抖动 / 丢包三个显示项目——**两个进程不会各自 ping 一份**；
 3. `TMGraph.exe` 创建一个置顶、无激活、鼠标穿透的层窗口，按 `TrafficMonitor 窗口高度 / 41 逻辑单位`
@@ -97,10 +105,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 若已把 `zig.exe` 放进 PATH，也可直接手写命令：
 
 ```bat
-zig c++ -target x86_64-windows-gnu -O2 -mwindows -o bin\TMGraph.exe  src\TMGraph.cpp  -lws2_32 -luser32 -lgdi32
+zig c++ -target x86_64-windows-gnu -O2 -Wl,--subsystem,windows -o bin\TMGraph.exe src\TMGraph.cpp  -lws2_32 -luser32 -lgdi32
 zig c++ -target x86_64-windows-gnu -shared -O2 -fno-exceptions -fno-rtti -o bin\TMJitter.dll src\TMJitter.cpp -lws2_32 -luser32
-zig c++ -target x86_64-windows-gnu -O2 -o bin\TMTest.exe src\TMTest.cpp -luser32
+zig c++ -target x86_64-windows-gnu -O2 -municode -o bin\TMTest.exe src\TMTest.cpp -luser32
 ```
+
+两个容易踩的坑，手写命令时留意（`build.ps1` 已处理）：
+
+- `TMGraph.exe` 必须用 `-Wl,--subsystem,windows` 指定 GUI 子系统。写 `-mwindows` 时 zig 只给一条
+  `argument unused` 警告、照常编译成功，但产物是**控制台子系统**——双击会带出一个黑框；
+- `TMTest.cpp` 的入口是 `wmain`，必须加 `-municode`，否则 `lld-link` 报
+  `undefined symbol: WinMain`。
 
 自检：
 
@@ -133,7 +148,7 @@ TrafficMonitor\
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `host` | `223.5.5.5` | 探测目标（建议用本地 DNS 或网关，避免跨运营商抖动） |
-| `interval_ms` | `100` | 采样间隔，10 Hz |
+| `interval_ms` | `100` | 采样间隔（名义值）。实际节拍 = `max(该值, RTT)`，RTT 高时自动变慢，这是刻意的，见第 2 节 |
 | `timeout_ms` | `1000` | ICMP 超时；等满该值仍无回包即判「超时」，同时决定能测到的最高延迟（上限 3000） |
 | `width_units` | `200` | 叠加层宽度，单位为皮肤的布局单位 |
 | `px_per_sample` | `4` | 每个采样占多少布局单位；决定柱宽、滚动速度与可见时间窗 |
@@ -155,6 +170,9 @@ TrafficMonitor\
 折线疏密由 `px_per_sample` 决定：图区宽度约 158 个布局单位，取 `4` 时每个采样占 4 单位，
 100% 缩放下约 39 点、3.9 秒；取 `3` 约 52 点、5.2 秒（柱宽 2 像素）；取 `6` 约 26 点、2.6 秒
 （柱宽 5 像素，最清爽但历史最短）。可见时长约为 `15.2 / px_per_sample` 秒。
+上述秒数按每拍 100 ms 计算；**实际跨度 = 样本数 × `max(interval_ms, RTT)`**，
+所以 218 ms 的目标在 `px_per_sample=4` 下这一窗覆盖的不是 3.9 秒而是约 8.5 秒。
+横轴一格恒等于一次往返，图不会因为延迟高而"补帧"缩短跨度——「最大」统计的正是这一窗内的峰值。
 折线模式（`chart=line`）下画笔宽度由 `line_width` 决定，但超过 2 像素时相邻采样段会互相覆盖。
 
 柱状模式（默认）的规则：
