@@ -4,14 +4,19 @@
 //   zig c++ -target x86_64-windows-gnu -O2 -Wl,--subsystem,windows -o bin/TMGraph.exe src/TMGraph.cpp -lws2_32 -luser32 -lgdi32
 //
 // 行为：
-//   1. 以 100ms（10 次/秒）向目标地址发 ICMP，记录 RTT；
+//   1. 以 100ms 为间隔向目标地址发 ICMP，同步等待回包后记录 RTT。
+//      因此实际采样节拍 = max(interval_ms, RTT)：延迟越高图推进越慢，
+//      这个"顿"是刻意保留的——横向推进速度本身就是回包速率的可视化。
 //   2. 在 TrafficMonitor 皮肤窗口左侧贴边显示延迟图，默认 chart=bar（柱状）：
 //      每根柱子 = 一次往返，柱高 = 该次 RTT，柱色由该点自身判定
 //      < 40ms 绿、40~90ms 黄、> 90ms 红；柱宽与滚动速度由 px_per_sample / bar_width 调整。
 //      纵轴上限由 plot_max_ms 决定（默认 200），超过上限的样本一律压到图顶、以红色呈现；
 //      chart=bar 时可选叠一条纯白趋势线（line_width，默认 2px，0=不画）。
-//      右侧「最大」数字按实测值显示，不设上限（超时样本无实测值，按当前 timeout_ms 计入）；
-//      右下角「延迟」在本次无回包、或 RTT 超过 timeout_show_ms（默认 400）时显示「超时」二字；
+//      **纵轴上限只管图，不管数字**：右侧「最大」与右下角「延迟」都饱和显示——
+//      无数据「--」/ 低于 slow_show_ms（默认 400）给具体毫秒 / 越过则饱和为「400+」。
+//      两块的区别只在「超时」的触发条件：「延迟」看最新一拍，无回包即「超时」；
+//      「最大」只看峰值，单点丢包不影响它，只有整窗零回包才「超时」。
+//      把"慢"与"丢"分成两个词是刻意的：都用「超时」会让丢包和拥塞互相掩盖。
 //   3. 把采样写入共享内存 Local\TMGraphPing，供 TMJitter.dll 复用同一份数据。
 
 #define WIN32_LEAN_AND_MEAN
@@ -78,8 +83,8 @@ static int                 g_pxPerSample = 4;       // 每采样占多少布局�
 static int                 g_chart = 1;             // 0=折线（三色）1=柱状（默认）
 static int                 g_barWidth = 0;          // 柱宽（布局单位）；0 = 自动填满采样间距
 static int                 g_lineWidth = 0;         // 白色趋势折线线宽；0 = 不画
-static int                 g_plotMaxMs = 200;       // 折线纵轴上限；超出者压到图顶、画红色
-static int                 g_showTimeoutMs = 400;   // 「延迟」块改显 「超时」 二字的阈值
+static int                 g_plotMaxMs = 200;       // 折线纵轴上限；超出者压到图顶、画红色（只管图，不管右边的数字）
+static int                 g_slowShowMs = 400;     // 数字饱和阈值：>= 此值只显示「400+」，低于才显示具体毫秒
 static int                 g_thLow = 40;
 static int                 g_thHigh = 90;
 static int                 g_scale = 3;            // 0=线性 1=平方根 2=对数 3=混合（默认；0 在左下角，低延迟贴底）
@@ -98,7 +103,7 @@ static HWND                g_tmWnd = nullptr;
 static DWORD               g_tmPid = 0;
 static int                 g_missCount = 0;
 static bool                g_loggedDock = false;
-static int                 g_viewMax = -1;          // 折线可见窗内的最大延迟
+static int                 g_viewMax = -1;          // 折线可见窗内的最大实测延迟；-1 = 窗内没有有效回包
 
 // ---------------------------------------------------------------------------
 // 配置
@@ -124,7 +129,10 @@ static void LoadConfig()
     g_barWidth    = (int)GetPrivateProfileIntW(L"config", L"bar_width",        0, g_iniPath);
     g_lineWidth   = (int)GetPrivateProfileIntW(L"config", L"line_width",       0, g_iniPath);
     g_plotMaxMs   = (int)GetPrivateProfileIntW(L"config", L"plot_max_ms",    200, g_iniPath);
-    g_showTimeoutMs = (int)GetPrivateProfileIntW(L"config", L"timeout_show_ms", 400, g_iniPath);
+    // 数字饱和阈值：≥ 此值不再显示具体毫秒，改为「<阈值>+」
+    // 兼容上一版的 timeout_show_ms 键名，避免旧配置失效
+    g_slowShowMs  = (int)GetPrivateProfileIntW(L"config", L"slow_show_ms",
+                     (int)GetPrivateProfileIntW(L"config", L"timeout_show_ms", 400, g_iniPath), g_iniPath);
     g_thLow       = (int)GetPrivateProfileIntW(L"config", L"th_low_ms",       40, g_iniPath);
     g_thHigh      = (int)GetPrivateProfileIntW(L"config", L"th_high_ms",      90, g_iniPath);
 
@@ -144,6 +152,9 @@ static void LoadConfig()
     if (g_intervalMs > 2000) g_intervalMs = 2000;
     if (g_timeoutMs < 200)   g_timeoutMs = 200;
     if (g_timeoutMs > 3000)  g_timeoutMs = 3000;
+    // 采样超时决定"能测到多高的延迟"：RTT 打满 timeout_ms 仍无回包就判超时。
+    // 想让 1 秒以上的尖峰也显示成具体数值，就把 timeout_ms 调大（最大 3000）。
+    if (g_timeoutMs < g_intervalMs) g_timeoutMs = g_intervalMs;
     if (g_widthUnits < 60)   g_widthUnits = 60;
     if (g_widthUnits > 600)  g_widthUnits = 600;
     if (g_pxPerSample < 1)   g_pxPerSample = 1;
@@ -155,12 +166,11 @@ static void LoadConfig()
     // 折线纵轴上限：限定在 40..3000 之间（与 timeout_ms 的合法区间一致）
     if (g_plotMaxMs < 40)         g_plotMaxMs = 40;
     if (g_plotMaxMs > 3000)       g_plotMaxMs = 3000;
-    // 「超时」显示阈值：不得低于 40ms，也不得超过 timeout_ms
-    // （超过 timeout_ms 没有意义——真超时的样本本来就已被判为无回包）
-    if (g_showTimeoutMs < 40)             g_showTimeoutMs = 40;
-    if (g_showTimeoutMs > g_timeoutMs)    g_showTimeoutMs = g_timeoutMs;
     if (g_thHigh >= g_plotMaxMs)  g_thHigh = g_plotMaxMs - 10;
     if (g_thHigh <= g_thLow)      g_thHigh = g_thLow + 10;
+    // 饱和阈值：不能低于 40，也不能超过 timeout_ms（超过没有意义——那种情况本来就判无回包）
+    if (g_slowShowMs < 40)              g_slowShowMs = 40;
+    if (g_slowShowMs > g_timeoutMs)     g_slowShowMs = g_timeoutMs;
 
     wchar_t exist[8];
     GetPrivateProfileStringW(L"config", L"host", L"", exist, 8, g_iniPath);
@@ -175,7 +185,7 @@ static void LoadConfig()
         wsprintfW(tmp, L"%d", g_thLow);       WritePrivateProfileStringW(L"config", L"th_low_ms",    tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_thHigh);      WritePrivateProfileStringW(L"config", L"th_high_ms",   tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_plotMaxMs);   WritePrivateProfileStringW(L"config", L"plot_max_ms",  tmp, g_iniPath);
-        wsprintfW(tmp, L"%d", g_showTimeoutMs); WritePrivateProfileStringW(L"config", L"timeout_show_ms", tmp, g_iniPath);
+        wsprintfW(tmp, L"%d", g_slowShowMs);  WritePrivateProfileStringW(L"config", L"slow_show_ms", tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_barWidth);    WritePrivateProfileStringW(L"config", L"bar_width",   tmp, g_iniPath);
         wsprintfW(tmp, L"%d", g_lineWidth);   WritePrivateProfileStringW(L"config", L"line_width",  tmp, g_iniPath);
         WritePrivateProfileStringW(L"config", L"chart", L"bar", g_iniPath);
@@ -192,6 +202,17 @@ static void LoadConfig()
             wchar_t tmp[16];
             wsprintfW(tmp, L"%d", g_plotMaxMs);
             WritePrivateProfileStringW(L"config", L"plot_max_ms", tmp, g_iniPath);
+        }
+
+        // 老配置没有 slow_show_ms（或上一版的 timeout_show_ms）：补写默认值，
+        // 让"几百毫秒以上就只显示 400+"这个阈值成为看得见、可调的一项
+        wchar_t tmpS[8] = L"";
+        GetPrivateProfileStringW(L"config", L"slow_show_ms", L"", tmpS, 8, g_iniPath);
+        if (tmpS[0] == L'\0')
+        {
+            wchar_t tmp[16];
+            wsprintfW(tmp, L"%d", g_slowShowMs);
+            WritePrivateProfileStringW(L"config", L"slow_show_ms", tmp, g_iniPath);
         }
 
         // 老配置没有 chart / bar_width / line_width：补写，让用户看得见可调项
@@ -319,6 +340,13 @@ static unsigned long ResolveHost(const wchar_t* host)
     return INADDR_NONE;
 }
 
+// ---------------------------------------------------------------------------
+// 采样：同步发包，一次探测一个样本
+//
+// 注意这是刻意的设计，不是缺陷：实际节拍 = max(interval_ms, RTT)。
+// RTT 超过 interval 时图会推进得慢、甚至停一下再整屏跳一格 —— 这个"顿"
+// 本身就是"回包有多慢"的可视化，不做平滑、不做补帧，横轴一格永远等于一次往返。
+// ---------------------------------------------------------------------------
 static DWORD WINAPI PingThreadProc(LPVOID)
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -354,7 +382,7 @@ static DWORD WINAPI PingThreadProc(LPVOID)
 
         PushSample(GetTickCount64(), rtt);
 
-        // 保持稳定节拍
+        // 保持稳定节拍（回包慢时这一拍会被吃掉，节拍随之变慢）
         unsigned long long spent = GetTickCount64() - now;
         int wait = g_intervalMs - (int)spent;
         if (wait > 5) Sleep((DWORD)wait);
@@ -497,16 +525,17 @@ static void DrawSpark(HDC dc, int w, int h)
         if (vis > n) vis = n;
         int first = n - vis;
 
-        // 「最大」= 当前折线可见时间窗内的最大延迟（超时按 timeout_ms 计）
-        int vmax = 0;
+        // 「最大」= 当前折线可见窗内的最大**实测**延迟，**不判定丢包**。
+        // 单点无回包（哪怕窗内出现好几次）都不影响这一块：丢包由「延迟」块
+        // （最新一拍）和插件里的「丢包率」项负责，这里重复播报只会让峰值长期不可见
+        // ——窗内约 39 个样本，2% 丢包率下就有约 55% 的时间看不到数字。
+        // 只有整窗一个有效回包都没有时才没有"最大"可言，由面板显示「超时」。
+        int vmax = -1;
         for (int i = 0; i < vis; i++)
         {
-            int v = buf[first + i].rtt < 0 ? g_timeoutMs : buf[first + i].rtt;
-            if (v > vmax) vmax = v;
+            int v = buf[first + i].rtt;
+            if (v >= 0 && v > vmax) vmax = v;
         }
-        // 「最大」不再有任何上限：直接显示窗口内的实测最大值。
-        // 超时样本没有实测 RTT，按当前 timeout_ms 计入——所以断网时「最大」会停在超时阈值
-        // （1000 只是 timeout_ms 的默认值，不再是硬编码的上限）。
         g_viewMax = vmax;
 
         // ---- 柱宽与布局 ----
@@ -696,12 +725,31 @@ static void DrawPanel(HDC dc, int w, int h)
         DeleteObject(ob);
 
         wchar_t buf[24];
-        if (g_viewMax < 0) lstrcpyW(buf, L"--");
-        else               wsprintfW(buf, L"%d", g_viewMax);
+        COLORREF vcol;
+        if (g_total <= 0)
+        {
+            lstrcpyW(buf, L"--");                       // 还没采到任何数据
+            vcol = SevColor(0);
+        }
+        else if (g_viewMax < 0)
+        {
+            lstrcpyW(buf, L"超时");                     // 整窗一个回包都没有：没有"最大"可言
+            vcol = COL_V_RED;
+        }
+        else if (g_viewMax >= g_slowShowMs)
+        {
+            wsprintfW(buf, L"%d+", g_slowShowMs);       // 慢到越过阈值：饱和显示，不再区分 500/600/800
+            vcol = COL_V_RED;
+        }
+        else
+        {
+            wsprintfW(buf, L"%d", g_viewMax);           // 阈值以内给具体毫秒
+            vcol = SevColor(SevOf(g_viewMax));
+        }
 
         // 与皮肤下半层「延迟」块的标签位置对齐（比视觉居中低约 2px）
         int pad = (int)(h * 0.045 + 0.5);
-        DrawCellText(dc, cellX, w, h, L"最大", buf, SevColor(SevOf(g_viewMax)), pad);
+        DrawCellText(dc, cellX, w, h, L"最大", buf, vcol, pad);
     }
 
     // 外框：只补一条左缘，颜色取皮肤左缘的 rgb(57,75,93)。
@@ -725,7 +773,9 @@ static void DrawLatencyCell(HDC dc, int w, int h)
     FillRect(dc, &all, bg);
     DeleteObject(bg);
 
-    // 三种状态：无数据「--」/ 超时「超时」（无回包，或 RTT 超过 timeout_show_ms）/ 正常数字
+    // 三种状态：无数据「--」/ 无回包「超时」/ 正常数字（>= slow_show_ms 时饱和为「400+」）。
+    // 「超时」只表示"等满 timeout_ms 一个字节都没回来"，与"慢"是两件不同的事：
+    // 前者是丢包，后者是拥塞，分开显示才不会被互相掩盖。
     bool hasData = (g_total > 0);
     int lat = LatestLatency();
     wchar_t buf[24];
@@ -735,9 +785,14 @@ static void DrawLatencyCell(HDC dc, int w, int h)
         lstrcpyW(buf, L"--");
         col = SevColor(0);
     }
-    else if (lat < 0 || lat > g_showTimeoutMs)
+    else if (lat < 0)
     {
         lstrcpyW(buf, L"超时");
+        col = COL_V_RED;
+    }
+    else if (lat >= g_slowShowMs)
+    {
+        wsprintfW(buf, L"%d+", g_slowShowMs);
         col = COL_V_RED;
     }
     else
@@ -1170,7 +1225,7 @@ static void SnapshotMode(const wchar_t* path)
         if (i >= 420 && i < 433)  rtt = 95 + (i % 70);        // 黄 / 红 过渡
         if (i >= 460 && i < 467)  rtt = 48 + (i % 25);        // 黄
         if (i >= 490 && i < 501)  rtt = 260 + (i % 200);
-        if (i == TMPING_MAX_SAMPLES - 1) rtt = 430;           // 延迟块应显示「超时」
+        if (i == TMPING_MAX_SAMPLES - 1) rtt = 430;           // 越过 400 → 两块都应显示「400+」
         PushSample(t + i * 100, rtt);
     }
 
@@ -1186,6 +1241,52 @@ static void SnapshotMode(const wchar_t* path)
     if (dot && (!bs || dot > bs)) lstrcpyW(dot, L"-cell.bmp");
     else                          lstrcatW(cp, L"-cell.bmp");
     SaveSurface(cp, 63, 61, DrawLatencyCell);
+
+    // 补一张阈值以内：350ms → 「延迟」必须仍是具体数字「350」，不能被饱和掉
+    PushSample(t + (unsigned long long)(TMPING_MAX_SAMPLES - 1) * 100 + 50, 350);
+    wchar_t cpm[MAX_PATH];
+    lstrcpyW(cpm, path);
+    dot = wcsrchr(cpm, L'.');
+    bs = wcsrchr(cpm, L'\\');
+    if (dot && (!bs || dot > bs)) lstrcpyW(dot, L"-cell-mid.bmp");
+    else                          lstrcatW(cpm, L"-cell-mid.bmp");
+    SaveSurface(cpm, 63, 61, DrawLatencyCell);
+
+    // 再补一张：最新样本无回包 → 「延迟」必须显示「超时」
+    PushSample(t + (unsigned long long)TMPING_MAX_SAMPLES * 100 + 1, -1);
+    wchar_t cp2[MAX_PATH];
+    lstrcpyW(cp2, path);
+    dot = wcsrchr(cp2, L'.');
+    bs = wcsrchr(cp2, L'\\');
+    if (dot && (!bs || dot > bs)) lstrcpyW(dot, L"-timeout.bmp");
+    else                          lstrcatW(cp2, L"-timeout.bmp");
+    SaveSurface(cp2, 63, 61, DrawLatencyCell);
+
+    // 关键回归：窗内**有**丢包但峰值只有 350 → 「最大」必须显示「350」，不能变成「超时」。
+    // 老规则是"窗内出现一个无回包就整块「超时」"，会在 2% 丢包时遮蔽一半以上时间的峰值。
+    for (int i = 0; i < 60; i++)
+    {
+        int rtt = (i == 55) ? -1 : 350;                        // 倒数第 6 个样本丢包
+        PushSample(t + (unsigned long long)(TMPING_MAX_SAMPLES + 200 + i) * 100, rtt);
+    }
+    wchar_t cpd[MAX_PATH];
+    lstrcpyW(cpd, path);
+    dot = wcsrchr(cpd, L'.');
+    bs = wcsrchr(cpd, L'\\');
+    if (dot && (!bs || dot > bs)) lstrcpyW(dot, L"-drop.bmp");
+    else                          lstrcatW(cpd, L"-drop.bmp");
+    SaveSurface(cpd, 300, 61, DrawPanel);
+
+    // 再补一张：整窗无回包 → 「最大」与「延迟」都必须是「超时」，不能出现被 timeout_ms 填出来的数字
+    for (int i = 0; i < 80; i++)
+        PushSample(t + (unsigned long long)(TMPING_MAX_SAMPLES + 10 + i) * 100, -1);
+    wchar_t cp3[MAX_PATH];
+    lstrcpyW(cp3, path);
+    dot = wcsrchr(cp3, L'.');
+    bs = wcsrchr(cp3, L'\\');
+    if (dot && (!bs || dot > bs)) lstrcpyW(dot, L"-blackout.bmp");
+    else                          lstrcatW(cp3, L"-blackout.bmp");
+    SaveSurface(cp3, 300, 61, DrawPanel);
 }
 
 // ---------------------------------------------------------------------------

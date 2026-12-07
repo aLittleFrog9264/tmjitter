@@ -99,7 +99,8 @@ TMJitter $Version —— TrafficMonitor 延迟柱状图叠加组件
   line_width      叠加纯白趋势线，0 = 不画，1~4 为线宽
   chart           bar 柱状（默认） / line 折线
   plot_max_ms     纵轴上限，默认 200；超过的样本压到顶部并涂红
-  timeout_show_ms 超过该值（默认 400）时右下角显示「超时」二字
+  slow_show_ms    数字饱和阈值，默认 400；达到即显示「400+」而非具体毫秒
+                  （等满 timeout_ms 仍无回包才显示「超时」，两者含义不同）
 
 四、排错
   - 图表没出现：确认 TMGraph.exe 与 TrafficMonitor.exe 权限级别相同；
