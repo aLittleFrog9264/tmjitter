@@ -16,7 +16,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $bin  = Join-Path $root 'bin'
 $dist = Join-Path $root 'dist'
 
-if (-not $Version) { $Version = 'v0.4.0' }
+if (-not $Version) { $Version = 'v0.5.0' }
 
 if (-not $SkipBuild) {
     Write-Host "[1/4] build" -ForegroundColor Cyan

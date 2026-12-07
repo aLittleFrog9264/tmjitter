@@ -53,7 +53,7 @@
 
 - 想直接用：到 [Releases](../../releases) 下载 `TMJitter_v*.zip`，解压后按包内 `安装说明.txt` 复制 6 个文件；
 - 想自己编译：`pip install ziglang` 后运行 `build.ps1`，详见第 3 节；
-- 想自己出包：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.4.0`，
+- 想自己出包：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.5.0`，
   产物在 `dist\`（zip + sha256）。
 
 包内 `scripts\` 下的两个 `.bat` / `.ps1` 按作者本机路径（`D:\TrafficMonitor_V1.86_x64\TrafficMonitor`）写死，
