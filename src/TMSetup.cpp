@@ -8,7 +8,9 @@
 //   zig c++ -target x86_64-windows-gnu -O2 -Wl,--subsystem,windows -o bin/TMJitterSetup.exe build/payload.cpp src/TMSetup.cpp -luser32 -lgdi32 -lshell32 -ladvapi32 -lole32
 //
 // 行为：
-//   1. 自动定位 TrafficMonitor 目录（运行中的进程 → 常见安装位置 → 扫描各盘 → 手动选目录）；
+//   1. 自动定位 TrafficMonitor 目录（运行中的进程 → 常见安装位置 → 扫描各盘）；
+//      找不到就把内置的 V1.86 x64 便携包解压到 Program Files\TrafficMonitor（不可写则用
+//      %LOCALAPPDATA%\Programs\TrafficMonitor），因此机器上没有 TM 也能一键装完；
 //   2. 只在确实需要时才请求管理员权限（目标目录不可写 / TrafficMonitor 无法结束）；
 //   3. 结束旧实例 → 写入 7 个文件 → 改 config.ini（切皮肤、开 CPU/内存、关皮肤自动适配、
 //      必要时把皮肤位置上移让 82 单位高的双层面板留在屏幕内）→ 写开机自启 → 启动 TM；
@@ -29,13 +31,16 @@
 
 #define SKIN_DIR      L"皮肤11-抖动"
 #define SKIN_FALLBACK L"皮肤11"
-#define APP_TITLE     L"TMJitter 安装程序 v0.6.0"
+#define APP_TITLE     L"TMJitter 安装程序 v0.6.1"
 
 static wchar_t g_tmDir[MAX_PATH] = L"";
 static wchar_t g_exePath[MAX_PATH] = L"";
+static wchar_t g_targetDir[MAX_PATH] = L"";   // --target：强制安装目录（可不存在）
 static bool    g_uninstall = false;
 static bool    g_quiet = false;
 static bool    g_elevatedArg = false;
+static bool    g_freshInstall = false;        // 本次由内置包新部署了 TrafficMonitor
+static bool    g_noStart = false;             // --no-start：只写文件，不启动/重启 TM
 static HWND    g_ui = nullptr;
 static HWND    g_status = nullptr;
 static HFONT   g_font = nullptr;
@@ -460,6 +465,239 @@ static bool WriteAllPayload(wchar_t* err, int cch)
 }
 
 // ---------------------------------------------------------------------------
+// 内置 TrafficMonitor（V1.86 x64 便携包，以 RCDATA 资源形式编进本 exe）
+// 目标：机器上什么都没有时，双击一次也能得到完整悬浮窗。
+// 许可证：Anti-996 License v1.0，第 1 条要求随每个再分发副本附带原文，故解压后写 LICENSE-TrafficMonitor.txt。
+// ---------------------------------------------------------------------------
+static bool LoadRcData(const wchar_t* name, const unsigned char** data, DWORD* size)
+{
+    HRSRC r = FindResourceW(nullptr, name, MAKEINTRESOURCEW(10));   // 10 = RT_RCDATA
+    if (!r) return false;
+    HGLOBAL g = LoadResource(nullptr, r);
+    if (!g) return false;
+    *data = (const unsigned char*)LockResource(g);
+    *size = SizeofResource(nullptr, r);
+    return *data != nullptr && *size != 0;
+}
+
+static bool CreateDirRecursive(const wchar_t* dir)
+{
+    wchar_t probe[MAX_PATH];
+    wsprintfW(probe, L"%s\\~", dir);
+    return EnsureParent(probe);
+}
+
+static void DeleteTree(const wchar_t* dir)
+{
+    wchar_t pat[MAX_PATH];
+    wsprintfW(pat, L"%s\\*", dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (!lstrcmpW(fd.cFileName, L".") || !lstrcmpW(fd.cFileName, L"..")) continue;
+            wchar_t s[MAX_PATH];
+            wsprintfW(s, L"%s\\%s", dir, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            {
+                DeleteTree(s);
+            }
+            else
+            {
+                SetFileAttributesW(s, FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(s);
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(dir);
+}
+
+static bool CopyTree(const wchar_t* src, const wchar_t* dst)
+{
+    if (!CreateDirRecursive(dst)) return false;
+    wchar_t pat[MAX_PATH];
+    wsprintfW(pat, L"%s\\*", src);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    do
+    {
+        if (!lstrcmpW(fd.cFileName, L".") || !lstrcmpW(fd.cFileName, L"..")) continue;
+        wchar_t s[MAX_PATH], d[MAX_PATH];
+        wsprintfW(s, L"%s\\%s", src, fd.cFileName);
+        wsprintfW(d, L"%s\\%s", dst, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        {
+            if (!CopyTree(s, d)) ok = false;
+        }
+        else if (!CopyFileW(s, d, FALSE))
+        {
+            ok = false;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return ok;
+}
+
+static bool RunHidden(const wchar_t* cmd)
+{
+    wchar_t buf[1024];
+    lstrcpynW(buf, cmd, 1024);
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessW(nullptr, buf, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return false;
+    WaitForSingleObject(pi.hProcess, 120000);
+    DWORD rc = 1;
+    GetExitCodeProcess(pi.hProcess, &rc);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return rc == 0;
+}
+
+static void WriteBundleLicense(const wchar_t* dir)
+{
+    const unsigned char* data = nullptr;
+    DWORD size = 0;
+    if (!LoadRcData(L"TMLICENSE", &data, &size)) return;
+    wchar_t p[MAX_PATH];
+    wsprintfW(p, L"%s\\LICENSE-TrafficMonitor.txt", dir);
+    HANDLE h = CreateFileW(p, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    WriteFile(h, data, size, &wr, nullptr);
+    CloseHandle(h);
+}
+
+// 解压内置 zip 到 targetDir（zip 内是单个 TrafficMonitor\ 目录，这里把它摊平）
+static bool ExtractBundleTo(const wchar_t* targetDir, wchar_t* err, int cch)
+{
+    const unsigned char* zip = nullptr;
+    DWORD zsize = 0;
+    if (!LoadRcData(L"TMZIP", &zip, &zsize))
+    {
+        wsprintfW(err, L"内置 TrafficMonitor 包读取失败（exe 资源缺失，请重新下载安装包）");
+        return false;
+    }
+
+    wchar_t sys[MAX_PATH];
+    if (!GetSystemDirectoryW(sys, MAX_PATH))
+    {
+        wsprintfW(err, L"取不到 System32 路径");
+        return false;
+    }
+
+    wchar_t temp[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, temp)) lstrcpynW(temp, L"C:\\Windows\\Temp\\", MAX_PATH);
+    wchar_t tmpZip[MAX_PATH], tmpDir[MAX_PATH];
+    wsprintfW(tmpZip, L"%sTMJitter_TM186.zip", temp);
+    wsprintfW(tmpDir, L"%sTMJitter_TM186", temp);
+
+    HANDLE h = CreateFileW(tmpZip, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+    {
+        wsprintfW(err, L"无法写入临时文件：%s", tmpZip);
+        return false;
+    }
+    DWORD wr = 0;
+    BOOL wok = WriteFile(h, zip, zsize, &wr, nullptr);
+    CloseHandle(h);
+    if (!wok || wr != zsize)
+    {
+        wsprintfW(err, L"临时文件写入不完整：%s", tmpZip);
+        return false;
+    }
+
+    DeleteTree(tmpDir);
+    CreateDirRecursive(tmpDir);
+
+    wchar_t inner[MAX_PATH];
+    wsprintfW(inner, L"%s\\TrafficMonitor", tmpDir);
+
+    // 首选 Windows 自带的 bsdtar（Win10 1803+），失败再退回 PowerShell Expand-Archive
+    wchar_t cmd[1024];
+    wsprintfW(cmd, L"\"%s\\tar.exe\" -xf \"%s\" -C \"%s\"", sys, tmpZip, tmpDir);
+    RunHidden(cmd);
+    if (!DirHasTm(inner))
+    {
+        wsprintfW(cmd, L"\"%s\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -ExecutionPolicy Bypass "
+                       L"-Command \"Expand-Archive -LiteralPath '%s' -DestinationPath '%s' -Force\"",
+                  sys, tmpZip, tmpDir);
+        RunHidden(cmd);
+    }
+    if (!DirHasTm(inner))
+    {
+        wsprintfW(err, L"解压内置 TrafficMonitor 失败（tar 与 PowerShell 都未成功）");
+        DeleteTree(tmpDir);
+        DeleteFileW(tmpZip);
+        return false;
+    }
+
+    if (!CreateDirRecursive(targetDir) || !CopyTree(inner, targetDir) || !DirHasTm(targetDir))
+    {
+        wsprintfW(err, L"复制 TrafficMonitor 到 %s 失败", targetDir);
+        DeleteTree(tmpDir);
+        DeleteFileW(tmpZip);
+        return false;
+    }
+
+    WriteBundleLicense(targetDir);
+    DeleteTree(tmpDir);
+    DeleteFileW(tmpZip);
+    UiFmt(L"  · 已解压内置 TrafficMonitor V1.86 x64 到 %s", targetDir);
+    return true;
+}
+
+static bool ChooseBundleTarget(wchar_t* err, int cch)
+{
+    if (g_targetDir[0])
+    {
+        if (!ExtractBundleTo(g_targetDir, err, cch)) return false;
+        lstrcpynW(g_tmDir, g_targetDir, MAX_PATH);
+        return true;
+    }
+
+    wchar_t pf[MAX_PATH];
+    if (GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH))
+    {
+        wchar_t cand[MAX_PATH];
+        wsprintfW(cand, L"%s\\TrafficMonitor", pf);
+        if (ExtractBundleTo(cand, err, cch)) { lstrcpynW(g_tmDir, cand, MAX_PATH); return true; }
+        UiFmt(L"  · Program Files 不可写（%s），改用用户目录", pf);
+    }
+
+    wchar_t la[MAX_PATH];
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", la, MAX_PATH))
+    {
+        wchar_t cand[MAX_PATH];
+        wsprintfW(cand, L"%s\\Programs\\TrafficMonitor", la);
+        if (ExtractBundleTo(cand, err, cch)) { lstrcpynW(g_tmDir, cand, MAX_PATH); return true; }
+    }
+    return false;
+}
+
+static bool RunningTmInDir(const wchar_t* dir)
+{
+    DWORD pid;
+    wchar_t exe[MAX_PATH];
+    if (!FindProcPid(L"TrafficMonitor.exe", &pid)) return false;
+    if (!ProcPath(pid, exe, MAX_PATH)) return false;
+    wchar_t* s = wcsrchr(exe, L'\\');
+    if (!s) return false;
+    *s = L'\0';
+    return lstrcmpiW(exe, dir) == 0;
+}
+
+// ---------------------------------------------------------------------------
 // config.ini 处理（字节级，保留 UTF-8 BOM，绝不交给 WritePrivateProfileString 破坏中文）
 // ---------------------------------------------------------------------------
 static bool KeyIs(const char* line, const char* key)
@@ -519,16 +757,27 @@ static bool PatchConfig(wchar_t* err, int cch)
     int py = (int)GetPrivateProfileIntW(L"config", L"position_y", -1, path);
     int nx = px, ny = py;
     bool fixPos = (px >= 0 && py >= 0);
+
     RECT wa;
-    if (fixPos && SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0))
+    bool haveWa = SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0) != 0;
+    int dpi = GetDpi();
+    int skinW = MulDiv(200, dpi, 96);
+    int skinH = MulDiv(82, dpi, 96);
+    if (g_freshInstall && haveWa)
     {
-        int dpi = GetDpi();
-        int skinW = MulDiv(200, dpi, 96);
-        int skinH = MulDiv(82, dpi, 96);
-        if (py >= 0 && py + skinH > wa.bottom) ny = wa.bottom - skinH;
-        if (ny >= 0 && ny < wa.top) ny = wa.top;
-        if (px >= 0 && px + skinW > wa.right) nx = wa.right - skinW;
-        if (nx >= 0 && nx < wa.left) nx = wa.left;
+        // 全新部署：直接放到工作区右下角，避免留一台机器上默认位置飘到屏幕外
+        nx = wa.right - skinW - MulDiv(16, dpi, 96);
+        ny = wa.bottom - skinH - MulDiv(16, dpi, 96);
+        if (nx < wa.left) nx = wa.left;
+        if (ny < wa.top) ny = wa.top;
+        fixPos = true;
+    }
+    else if (fixPos && haveWa)
+    {
+        if (py + skinH > wa.bottom) ny = wa.bottom - skinH;
+        if (ny < wa.top) ny = wa.top;
+        if (px + skinW > wa.right) nx = wa.right - skinW;
+        if (nx < wa.left) nx = wa.left;
     }
 
     Buf out;
@@ -641,9 +890,11 @@ static bool PatchConfig(wchar_t* err, int cch)
     WriteFile(wf, out.data, (DWORD)out.len, &w, nullptr);
     CloseHandle(wf);
 
-    if (fixPos && (nx != px || ny != py))
+    if (g_freshInstall)
+        UiFmt(L"  · 窗口按工作区右下角放置 (%d, %d)", nx, ny);
+    else if (fixPos && (nx != px || ny != py))
         UiFmt(L"  · 皮肤高度翻倍，窗口位置微调为 (%d, %d)", nx, ny);
-    UiFmt(L"  · 已切皮肤：%s，已开启 CPU/内存显示（原配置备份为 config.ini.tmjitter.bak）", SKIN_DIR);
+    UiFmt(L"  · 已切皮肤：%s，已开启 CPU/内存显示（配置已备份为 config.ini.tmjitter.bak）", SKIN_DIR);
 
     HeapFree(GetProcessHeap(), 0, out.data);
     HeapFree(GetProcessHeap(), 0, in);
@@ -661,8 +912,11 @@ static void SetAutostart(bool on)
         return;
     if (on)
     {
+        wchar_t dir[MAX_PATH + 8];
+        lstrcpynW(dir, g_tmDir, MAX_PATH);
+        NormalizeSlashes(dir);                 // --target 可能带正斜杠，统一成反斜杠
         wchar_t v[MAX_PATH + 8];
-        wsprintfW(v, L"\"%s\\TMGraph.exe\"", g_tmDir);
+        wsprintfW(v, L"\"%s\\TMGraph.exe\"", dir);
         RegSetValueExW(k, L"TMGraph", 0, REG_SZ, (const BYTE*)v,
                        (DWORD)((lstrlenW(v) + 1) * sizeof(wchar_t)));
     }
@@ -760,15 +1014,28 @@ static bool IsElevated()
     return elev;
 }
 
-static bool DirWritable()
+static bool DirWritableFor(const wchar_t* dir)
 {
+    if (!dir || !dir[0]) return false;
+    CreateDirRecursive(dir);            // 目标目录可能还不存在（内置包首次部署）
     wchar_t p[MAX_PATH];
-    wsprintfW(p, L"%s\\.tmjitter_write_test", g_tmDir);
+    wsprintfW(p, L"%s\\.tmjitter_write_test", dir);
     HANDLE h = CreateFileW(p, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     CloseHandle(h);
     return true;
+}
+
+static bool DirWritable()
+{
+    return DirWritableFor(g_tmDir[0] ? g_tmDir : g_targetDir);
+}
+
+static bool TmRunning()
+{
+    DWORD pid;
+    return FindProcPid(L"TrafficMonitor.exe", &pid);
 }
 
 static void RelaunchElevated()
@@ -813,9 +1080,35 @@ static void StopAll()
 static int DoInstall()
 {
     wchar_t err[512] = L"";
+    bool sameAsRunning = false;
+    bool startTm = false;
+
+    if (!g_tmDir[0])
+    {
+        UiLog(L"没有检测到 TrafficMonitor —— 开始部署内置的 V1.86 x64 便携版…");
+        if (!ChooseBundleTarget(err, 512))
+        {
+            UiFmt(L"  · 内置包部署失败：%s", err);
+            UiLog(L"  · 改为手动指定已有的 TrafficMonitor 目录");
+            if (!PickDir()) { g_failed = true; goto fail; }
+            err[0] = L'\0';
+        }
+        else
+        {
+            g_freshInstall = true;
+        }
+    }
 
     UiFmt(L"TrafficMonitor 目录：%s", g_tmDir);
-    StopAll();
+
+    sameAsRunning = RunningTmInDir(g_tmDir);
+    startTm = sameAsRunning || (g_freshInstall && !TmRunning());
+    if (sameAsRunning)
+        StopAll();
+    else if (TmRunning())
+        UiLog(L"  · 正在运行的实例在别的目录，不动它");
+    else
+        UiLog(L"  · 当前没有正在运行的 TrafficMonitor");
 
     UiLog(L"正在写入组件文件…");
     if (!WriteAllPayload(err, 512)) { g_failed = true; goto fail; }
@@ -826,6 +1119,14 @@ static int DoInstall()
     UiLog(L"正在登记开机自启…");
     SetAutostart(true);
     UiLog(L"  · HKCU\\...\\Run\\TMGraph");
+
+    if (g_noStart || !startTm)
+    {
+        UiLog(L"");
+        UiFmt(L"文件与配置已就绪（%s）。", g_freshInstall ? L"含内置 TrafficMonitor" : L"仅组件");
+        UiLog(L"已跳过启动 TrafficMonitor；运行一次 TrafficMonitor.exe 即可看到悬浮窗。");
+        return 0;
+    }
 
     UiLog(L"正在启动 TrafficMonitor…");
     if (!StartTm(err, 512)) { g_failed = true; goto fail; }
@@ -993,6 +1294,24 @@ static void ParseArgs()
         if (wcsncmp(p, L"--uninstall", 11) == 0) { g_uninstall = true; p += 11; }
         else if (wcsncmp(p, L"--quiet", 7) == 0) { g_quiet = true; p += 7; }
         else if (wcsncmp(p, L"--elevated", 10) == 0) { g_elevatedArg = true; p += 10; }
+        else if (wcsncmp(p, L"--no-start", 10) == 0) { g_noStart = true; p += 10; }
+        else if (wcsncmp(p, L"--target", 8) == 0)
+        {
+            p += 8;
+            while (*p == L' ' || *p == L'"') p++;
+            wchar_t buf[MAX_PATH];
+            int i = 0;
+            while (*p && *p != L'"' && *p != L' ' && i < MAX_PATH - 1) buf[i++] = *p++;
+            buf[i] = 0;
+            while (*p && *p != L' ') p++;
+            if (buf[0])
+            {
+                NormalizeSlashes(buf);          // 允许用户给 C:/foo/bar 这种写法
+                lstrcpynW(g_targetDir, buf, MAX_PATH);
+                // 目录里已有 TrafficMonitor 就直接用；没有则把内置包解压到这里
+                if (DirHasTm(buf)) lstrcpynW(g_tmDir, buf, MAX_PATH);
+            }
+        }
         else if (wcsncmp(p, L"--dir", 5) == 0)
         {
             p += 5;
@@ -1017,27 +1336,25 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
 
     ParseArgs();
 
-    if (!g_tmDir[0])
-    {
-        if (!AutoFindTm() && !PickDir())
-        {
-            if (!g_quiet)
-                MessageBoxW(nullptr,
-                            L"没有找到 TrafficMonitor。\n\n"
-                            L"请先安装 TrafficMonitor（V1.86 x64 及以上），再运行本安装程序；\n"
-                            L"也可以把本程序复制到 TrafficMonitor.exe 所在文件夹后运行。",
-                            APP_TITLE, MB_ICONERROR);
-            return 2;
-        }
-    }
+    // --dir 指向已有 TM 时 g_tmDir 已就位；否则先自动找；再找不到就留空，
+    // 由 DoInstall 部署内置的 V1.86 x64（不再要求用户先自己装 TM）。
+    if (!g_tmDir[0] && !g_targetDir[0]) AutoFindTm();
 
     // TrafficMonitor 的清单要求管理员权限（SHA2 校验/网卡统计），它拉起的 TMGraph 也会继承
     // 这个权限级；反过来，低权限进程没法结束它、也没法跨 UIPI 调整窗口层级。
-    // 所以本程序一律以管理员身份运行，只弹一次 UAC。
+    // 只有确实需要时才提权：要写 Program Files，或者目标目录不可写、正在运行的实例停不掉。
     if (!IsElevated())
     {
-        RelaunchElevated();
-        return 0;
+        bool needElev = false;
+        if (!g_tmDir[0] && !g_targetDir[0]) needElev = true;      // 将部署到 Program Files
+        else if (!DirWritable()) needElev = true;
+        if (!needElev && RunningTmInDir(g_tmDir[0] ? g_tmDir : g_targetDir))
+            needElev = !(CanTerminate(L"TrafficMonitor.exe") && CanTerminate(L"TMGraph.exe"));
+        if (needElev)
+        {
+            RelaunchElevated();
+            return 0;
+        }
     }
 
     CreateUi(hInst);

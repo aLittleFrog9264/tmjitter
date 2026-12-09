@@ -283,3 +283,40 @@ TrafficMonitor 会切到窄版，叠加层仍按 200 单位算坐标，右列必
   失败会逐条说明卡在哪一步，日志写 `<TM>\TMJitterSetup.log`。
 - `layout_s` 由 90×82 改成 200×82，窄版也不再有错位。
 - 删除写死路径的四个部署脚本；`make-release.ps1` 改为产出 `TMJitter_Setup_<ver>.exe`。
+
+## v0.6.1 —— 把上游便携包也装进去，做到真正零依赖
+
+### 动机
+
+v0.6.0 解决了「一键」，但仍要求机器上先有 TrafficMonitor。用户拿到的是一个
+「先装 A，再装 B」的两步流程，而 A 的下载页对普通用户并不显然。v0.6.1 把 A 也一起带走。
+
+### 做法
+
+- `assets/TrafficMonitor_V1.86_x64.zip`（1,471,133 B，sha256 `948ddc12…`，与上游 release 的 digest 一致）
+  以 `RCDATA` 资源编进安装器，exe 从 949,760 B 涨到 2,430,976 B；
+- 安装流程改为：找 TM（进程 → 同级 → 常见位置 → 扫盘）→ **找不到就解压内置包**
+  到 `C:\Program Files\TrafficMonitor`（不可写退 `%LOCALAPPDATA%\Programs\TrafficMonitor`）；
+- 解压用系统自带 `tar.exe`（bsdtar，Win10 1803+），失败退回 `Expand-Archive`；
+  两者都失败才提示手动选目录。zip 内层是单个 `TrafficMonitor\`，解压后摊平复制；
+- 全新安装没有 `config.ini`，因此附带 `assets/config-fresh.ini` 模板
+  （`keep_if_exists=1`：已有配置的用户完全不受影响），并把窗口放到工作区右下角；
+- 模板关掉 `check_update_when_start`：内置版是冻结版本，不该被提示去升级到未经本组件验证的 TM；
+- 许可证合规：Anti-996 v1.0 第 1 条要求随副本附带许可证原文，故解压后写
+  `LICENSE-TrafficMonitor.txt`，发布 zip 里也放一份；
+- 新增 `--target <目录>`（指定/新建安装目录）、`--no-start`（只写文件，便于离线验证）；
+- 提权判断细化：要写 Program Files、或目标目录不可写、或停不掉正在运行的实例时才提权；
+  目标目录与运行实例不同时不再结束进程，避免影响用户正在用的那份。
+
+### 顺带修正
+
+`README` 原先把上游 TrafficMonitor 写成 GPL-3.0，实际是 **Anti-996 License v1.0**
+（GitHub API 标为 `NOASSERTION`）。`PluginInterface.h` 文件头只有版权行，没有 GPL 字样。
+本项目自身仍是 GPL-3.0，但两者需要分别声明。
+
+### 验证
+
+在空目录 `--target` + `--no-start` 实跑：解压出 `TrafficMonitor.exe`（1,934,336 B，与 zip 内 sha256 一致）、
+11 个语言文件、13 套皮肤、两个硬件监控 DLL；7 个组件文件到位；
+`config.ini` 为 `skin_selected=皮肤11-抖动 / show_cpu_memory=true / skin_auto_adapt=false`、
+位置 `(2236, 1381)`（工作区右下角）；`TMTest.exe` 在新目录上读出 `TMPING 31~409 ms`、`TMJITTER 36~67`、`TMLOSS 0%`。

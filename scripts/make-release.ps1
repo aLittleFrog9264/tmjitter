@@ -1,11 +1,11 @@
 ﻿# make-release.ps1 —— 生成可上传到 GitHub Release 的产物
-# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.6.0
+# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.6.1
 #       加 -SkipBuild 可跳过编译，直接用 bin\ 现有产物打包
 #
 # 产物（都在 dist\ 下）：
-#   TMJitter_Setup_<版本>.exe          ← 主产物：双击即装，含全部文件
+#   TMJitter_Setup_<版本>.exe          ← 主产物：双击即装，含全部文件 + 内置 TrafficMonitor V1.86 x64
 #   TMJitter_Setup_<版本>.exe.sha256   ← 校验
-#   TMJitter_<版本>.zip                ← 备用：exe + 说明 + 许可证，文件名全 ASCII 避免解压乱码
+#   TMJitter_<版本>.zip                ← 备用：exe + 说明 + 两份许可证，文件名全 ASCII 避免解压乱码
 #
 # 为什么要单文件 exe：
 #   旧包要人手复制 7 个文件、右键切皮肤，绝大多数人只双击了 TMGraph.exe，
@@ -21,7 +21,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $bin  = Join-Path $root 'bin'
 $dist = Join-Path $root 'dist'
 
-if (-not $Version) { $Version = 'v0.6.0' }
+if (-not $Version) { $Version = 'v0.6.1' }
 
 if (-not $SkipBuild) {
     Write-Host '[1/3] build' -ForegroundColor Cyan
@@ -45,48 +45,55 @@ $setupName = "TMJitter_Setup_$Version.exe"
 Copy-Item $setup (Join-Path $stage $setupName) -Force
 Copy-Item (Join-Path $root 'README.md') (Join-Path $stage 'README.md') -Force
 Copy-Item (Join-Path $root 'LICENSE')   (Join-Path $stage 'LICENSE')   -Force
+Copy-Item (Join-Path $root 'assets\LICENSE-TrafficMonitor.txt') (Join-Path $stage 'LICENSE-TrafficMonitor.txt') -Force
 
 $readme = @"
 TMJitter $Version —— TrafficMonitor 延迟柱状图叠加组件
 ==========================================================
 
-用法（一步）
-  双击 $setupName → 若弹 UAC 点“是” → 等它自己关掉。
-  悬浮窗会直接变成：延迟柱状图 + 最大/延迟 + 网速/CPU/内存。
-  不需要手工复制文件，也不需要右键菜单切皮肤。
+用法（一步，什么都不用先装）
+  双击 $setupName → 若弹 UAC 点“是” → 等它自己关掉（约 15 秒）。
+  悬浮窗会直接变成：延迟柱状图 + 最大/延迟 + 网速 / CPU / 内存。
+
+  安装包里已经带了 TrafficMonitor V1.86 x64 便携版：
+  机器上没装 TrafficMonitor 也能一键装完，不需要先去下载它。
 
 安装程序做了什么
-  1. 自动找到 TrafficMonitor 目录（运行中的进程 → 常见安装位置 → 扫描各盘 →
-     都找不到才让你手动选文件夹）；
-  2. 结束旧实例，写入 7 个文件（TMGraph.exe / TMGraph.ini /
-     plugins\TMJitter.dll / plugins\TMJitter.ini / skins\皮肤11-抖动\ 三个文件）；
+  1. 找 TrafficMonitor：运行中的进程 → 常见安装位置 → 扫描各盘；
+     找到就用它；找不到就把内置的 V1.86 x64 解压到
+     C:\Program Files\TrafficMonitor（不可写则用 %LOCALAPPDATA%\Programs\TrafficMonitor）；
+  2. 写入 7 个组件文件（TMGraph.exe / TMGraph.ini / plugins 下 2 个 /
+     skins\皮肤11-抖动 下 3 个）；
   3. 改 TrafficMonitor 的 config.ini：切到皮肤11-抖动、打开 CPU/内存显示、
-     关掉皮肤自动适配（避免深色/浅色主题把它切成别的皮肤），
-     并把窗口位置上移到屏幕内（双层面板比原来高一倍）；原配置备份为
-     config.ini.tmjitter.bak；
-  4. 写开机自启 HKCU\...\Run\TMGraph，然后重启 TrafficMonitor，
+     关掉皮肤自动适配；全新安装时把窗口放到工作区右下角；
+     原配置备份为 config.ini.tmjitter.bak；
+  4. 写开机自启 HKCU\...\Run\TMGraph，启动（或重启）TrafficMonitor，
      等插件把 TMGraph.exe 拉起，并确认叠加层窗口真的出现。
 
+关于内置的 TrafficMonitor
+  - 版本固定为 V1.86 x64，不随上游更新；上游新版见
+    https://github.com/zhongyang219/TrafficMonitor/releases
+  - 内置版版权归 Zhong Yang，许可证为 "Anti 996" License v1.0，
+    原文见包内 LICENSE-TrafficMonitor.txt（安装时也会写入 TrafficMonitor 目录）。
+  - 内置配置关掉了“启动时检查更新”，避免它提示升级到未经本组件验证的版本。
+
 卸载
-  再运行一次 $setupName --uninstall
-  （或：结束 TMGraph.exe，删掉 TMGraph.exe / TMGraph.ini /
-   plugins\TMJitter.dll / plugins\TMJitter.ini / skins\皮肤11-抖动）
-  卸载不会动 TrafficMonitor 本体和你自己的其它皮肤。
+  再运行一次本 exe 并加 --uninstall
+  卸载只移除本组件，保留 TrafficMonitor 本体与你的其它皮肤。
+  想把内置的 TrafficMonitor 一起删掉，手动删除对应目录即可。
 
 前提
-  仅 Windows x64，仅 TrafficMonitor 1.86（x64）及以上。
+  仅 Windows x64（Win10 1803 及以上；解压优先用系统自带 tar，缺失时退回 PowerShell）。
 
 排错
-  - 提示“没有找到 TrafficMonitor”：把本 exe 复制到 TrafficMonitor.exe
-    所在文件夹再运行，或在弹窗里手动选择该文件夹。
   - 装了但看不到柱子：看 TrafficMonitor 目录下的 TMGraph.log；
     出现 z fallback: topmost 属预期（表示跨进程调序被拒，退回置顶）。
   - 目标地址默认 223.5.5.5，可改 TMGraph.ini 的 host（建议改成本地网关
     或本地 DNS，跨运营商会让抖动变大）。
   - 本程序未签名，首次运行可能被 SmartScreen 拦一次，点“更多信息 → 仍要运行”。
 
-许可证：GPL-3.0（见 LICENSE）。本组件派生自 TrafficMonitor 生态，
-修改与再分发须遵守 GPL-3.0，并保留上游版权声明。
+许可证：本组件 GPL-3.0（见 LICENSE）；内置的 TrafficMonitor 为 Anti-996 v1.0，
+见 LICENSE-TrafficMonitor.txt。
 "@
 Set-Content -LiteralPath (Join-Path $stage '安装说明.txt') -Value $readme -Encoding UTF8
 

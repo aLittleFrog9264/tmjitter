@@ -1,3 +1,8 @@
-// TMJitterSetup.exe 的资源：只放一份清单（要求管理员权限 + system DPI aware）
+// TMJitterSetup.exe 的资源
+//   1 24 = RT_MANIFEST（要求管理员权限 + system DPI aware）
+//   TMZIP / TMLICENSE = 内置的 TrafficMonitor V1.86 x64 便携包与其许可证原文
 // 编译：zig rc /fo build\TMSetup.res src\TMSetup.rc
+// 说明：rc 对内联文件名按「.rc 所在目录」解析，因此这里的相对路径指向 repo 的 assets\
 1 24 "TMSetup.manifest"
+TMZIP RCDATA "..\\assets\\TrafficMonitor_V1.86_x64.zip"
+TMLICENSE RCDATA "..\\assets\\LICENSE-TrafficMonitor.txt"

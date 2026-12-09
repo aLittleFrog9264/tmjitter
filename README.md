@@ -26,7 +26,7 @@
 ### 诚实说明
 
 - **不是原创算法。** ICMP 采样、皮肤布局的思路都建立在 TrafficMonitor 生态之上；
-  插件接口头文件 `src/include/PluginInterface.h` 来自 TrafficMonitor 项目（GPL-3.0）。
+  插件接口头文件 `src/include/PluginInterface.h` 来自 TrafficMonitor 项目（Copyright © Zhong Yang，2021）。
   真正属于本项目的只有那块叠加层窗口的绘制与参数化。
 - **以自用为主，不做质量承诺。** 参数默认值随版本可能变化，不保证向后兼容；
   作者觉得难看就改，改坏了自己也不知道的概率不为零。生产环境请自行评估。
@@ -50,16 +50,18 @@
 
 ## 0. 下载
 
-本仓库**只提供组件**，不包含 TrafficMonitor 本体——请先装
-[TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor/releases)（V1.86 x64 便携版及以上）。
+**v0.6.1 起不需要先装 TrafficMonitor**：安装包里已经带了 V1.86 x64 便携版。
 
 - 想直接用：到 [Releases](../../releases) 下载 **`TMJitter_Setup_v*.exe`**，双击 → UAC 点「是」→ 等它自己关掉。
-  安装程序会自动找 TrafficMonitor、写文件、切皮肤、改显示设置、登记自启、重启 TM 并确认延迟图挂上去。
-  不需要解压、不需要手工复制、也不需要右键菜单切皮肤。
+  安装程序会找 TrafficMonitor（找不到就用内置的解压一份）、写文件、切皮肤、改显示设置、登记自启、
+  启动 TM 并确认延迟图挂上去。不需要解压、不需要手工复制、也不需要右键菜单切皮肤。
 - 卸载：再运行一次同一个 exe，加参数 `--uninstall`。
 - 想自己编译：`pip install ziglang` 后运行 `build.ps1`，详见第 3 节；
-- 想自己出包：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.6.0`，
-  产物在 `dist\`（单文件 setup + zip + sha256）。
+- 想自己出包：`scripts\make-release.ps1 -Version v0.6.1`，产物在 `dist\`（单文件 setup + zip + sha256）。
+
+> 内置 TrafficMonitor 固定为 **V1.86 x64**，不随上游更新；它是 Zhong Yang 的作品，
+> 许可证为 **Anti-996 License v1.0**（原文见 `assets/LICENSE-TrafficMonitor.txt`，安装时会写入 TM 目录）。
+> 想用上游新版请自行下载覆盖，但本组件的皮肤/坐标只在这个版本上验证过。
 
 > v0.6.0 起不再需要手工复制 7 个文件。v0.5.0 及更早的 zip 只含裸文件，
 > 包内 `scripts\` 的两个 `.bat` / `.ps1` 还把作者本机路径
@@ -73,8 +75,10 @@
 | `bin/TMGraph.exe` | 叠加层窗口。ICMP 采样（名义 100 ms 一拍，实际节拍见第 2 节）+ 绘制柱状图 / 折线与数字，贴靠在皮肤左侧，鼠标穿透 |
 | `skin/` | 双层皮肤 `皮肤11-抖动`：200×82 逻辑单位，上层留给折线图，下层保留网速 / CPU / 内存 |
 | `bin/TMTest.exe` | 离线自检：加载 DLL、模拟主程序调用、打印各项目数值 |
-| `bin/TMJitterSetup.exe` | 一键安装 / 卸载（`--uninstall`）。所有文件内嵌在 exe 里，`src/TMSetup.cpp` |
-| `scripts/gen-payload.py` | 把上面这些文件内嵌成 C++ 数组，供 setup 使用 |
+| `bin/TMJitterSetup.exe` | 一键安装 / 卸载（`--uninstall`）。组件与内置 TrafficMonitor 全部编进 exe，`src/TMSetup.cpp` |
+| `assets/TrafficMonitor_V1.86_x64.zip` | 内置的上游便携包（Anti-996 v1.0），由 `src/TMSetup.rc` 作为 RCDATA 编进安装器 |
+| `assets/config-fresh.ini` | 全新安装时用的首份 `config.ini`（仅在原文件不存在时写入） |
+| `scripts/gen-payload.py` | 把组件文件内嵌成 C++ 数组，供 setup 使用 |
 | `tools/` | 调试期用的窗口 / 像素探针脚本（Python，可选） |
 | `docs/` | 效果截图与开发过程记录 |
 
@@ -127,16 +131,19 @@ zig c++ -target x86_64-windows-gnu -O2 -municode -o bin\TMTest.exe src\TMTest.cp
 bin\TMTest.exe bin\TMJitter.dll config
 ```
 
-## 4. 安装（一键，v0.6.0 起）
+## 4. 安装（一键，v0.6.1 起零依赖）
 
-双击 `TMJitter_Setup_v*.exe` → UAC 点「是」→ 等 10 秒左右，程序自己关掉就装好了。
+双击 `TMJitter_Setup_v*.exe` → UAC 点「是」→ 等 15 秒左右，程序自己关掉就装好了。
+**机器上完全没有 TrafficMonitor 也可以**，安装包自带 V1.86 x64 便携版（约 1.4 MB，压缩在 exe 里）。
 
 它按顺序做这些事：
 
 1. **定位 TrafficMonitor**：运行中的进程 → 安装包所在目录 → `ProgramFiles` / `LOCALAPPDATA` /
-   `APPDATA` / `ProgramData` / 桌面 / 下载 → 扫描各固定盘根目录的 `TrafficMonitor*` → 都找不到才弹目录选择框；
-2. **结束旧实例**（正常关闭优先，超时才强制），避免 `TMGraph.exe` 带着旧参数被插件重新拉起；
-3. **写入 7 个文件**（全部编译在 exe 内部，见 `scripts/gen-payload.py`）：
+   `APPDATA` / `ProgramData` / 桌面 / 下载 → 扫描各固定盘根目录的 `TrafficMonitor*`；
+   **都找不到就把内置包解压到 `C:\Program Files\TrafficMonitor`**
+   （不可写则退到 `%LOCALAPPDATA%\Programs\TrafficMonitor`），并写入 `LICENSE-TrafficMonitor.txt`；
+2. **结束旧实例**（仅当目标目录就是正在运行的那个实例，正常关闭优先，超时才强制）；
+3. **写入 7 个组件文件**（全部编译在 exe 内部，见 `scripts/gen-payload.py`）：
 
 ```
 TrafficMonitor\
@@ -144,21 +151,32 @@ TrafficMonitor\
 ├─ TMGraph.ini                  首次安装写入；已存在则保留你调过的参数
 ├─ plugins\TMJitter.dll         插件
 ├─ plugins\TMJitter.ini         首次安装写入；已存在则保留
-└─ skins\皮肤11-抖动\            200×82 双层皮肤（三个文件）
+├─ skins\皮肤11-抖动\            200×82 双层皮肤（三个文件）
+└─ config.ini                   仅在原本不存在时写入（内置模板，见 assets\config-fresh.ini）
 ```
 
 4. **改 `config.ini`**：`skin_selected=皮肤11-抖动`、`show_cpu_memory=true`、
-   `skin_auto_adapt=false`；窗口高度翻倍后若会超出工作区，按 DPI 把 `position_x/position_y`
-   收回屏幕内。原文件备份为 `config.ini.tmjitter.bak`。只做字节级替换，保留 UTF-8 BOM，不碰其它键；
+   `skin_auto_adapt=false`；全新安装时把窗口放到工作区右下角，已有安装则只在越界时按 DPI 收回屏幕内。
+   原文件备份为 `config.ini.tmjitter.bak`。只做字节级替换，保留 UTF-8 BOM，不碰其它键；
 5. **登记自启**：`HKCU\...\Run\TMGraph`；
-6. **重启 TrafficMonitor**（`ShellExecuteEx`，沿用它的清单提权），等插件把 `TMGraph.exe` 拉起来；
+6. **启动（或重启）TrafficMonitor**（`CreateProcess`，沿用清单提权），等插件把 `TMGraph.exe` 拉起来；
    6 秒没起来就自己拉一次；最后确认 `TMGraphOverlay` 窗口真的可见才算成功。
 
 失败不静默：窗口里逐条打印进度，出错会说明卡在哪一步；日志追加到 `<TM>\TMJitterSetup.log`。
+内置包解压失败时（`tar` 与 PowerShell 都不成），会退回「手动选择已有 TM 目录」。
+
+调试/移植用的参数：
+
+| 参数 | 作用 |
+| --- | --- |
+| `--target <目录>` | 指定安装目录；目录里没有 TM 就把内置包解压到这里 |
+| `--dir <目录>` | 只用已存在 TM 的目录（不触发内置包） |
+| `--no-start` | 只写文件与配置，不启动/重启 TM（便于离线检查） |
+| `--uninstall` | 卸载本组件，保留 TM 本体与其它皮肤 |
 
 > **必须与 TrafficMonitor 同权限运行。** TrafficMonitor 的清单要求管理员权限，
 > 它拉起的 `TMGraph.exe` 继承同一级别；不同权限级之间的 z 序调整会被 UIPI 拦截。
-> 因此安装器自身也以管理员身份运行，全程只弹一次 UAC。
+> 因此安装器要写 `Program Files` 时必然提权，全程只弹一次 UAC。
 
 ### 手动安装（仍然支持，排查用）
 
@@ -270,5 +288,15 @@ TrafficMonitor\
 
 ## 9. 许可
 
-GPL-3.0。本项目包含 TrafficMonitor 的插件接口头文件 `src/include/PluginInterface.h`（Copyright © Zhong Yang，GPL-3.0），
-故整体以 GPL-3.0 发布，详见 [`LICENSE`](LICENSE)。
+本项目（叠加层、插件、安装器）以 **GPL-3.0** 发布，详见 [`LICENSE`](LICENSE)。
+
+注意这里有两层：
+
+| 对象 | 许可证 |
+| --- | --- |
+| 本项目代码 | GPL-3.0 |
+| 内置的 TrafficMonitor V1.86 x64（`assets/TrafficMonitor_V1.86_x64.zip`） | **Anti-996 License v1.0**（Copyright © Zhong Yang），原文见 [`assets/LICENSE-TrafficMonitor.txt`](assets/LICENSE-TrafficMonitor.txt) |
+| `src/include/PluginInterface.h` | 文件头仅写 `Copyright (C) by Zhong Yang 2021`，来自 TrafficMonitor 项目 |
+
+Anti-996 v1.0 允许再分发，第 1 条要求「在每个再分发副本上显著、未经修改地展示该许可证与声明」，
+因此安装器解压内置包后会把 `LICENSE-TrafficMonitor.txt` 写入 TrafficMonitor 目录，发布 zip 里也带一份。
