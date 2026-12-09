@@ -53,14 +53,17 @@
 本仓库**只提供组件**，不包含 TrafficMonitor 本体——请先装
 [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor/releases)（V1.86 x64 便携版及以上）。
 
-- 想直接用：到 [Releases](../../releases) 下载 `TMJitter_v*.zip`，解压后按包内 `安装说明.txt` 复制 7 个文件
-  （`TMGraph.exe`、`TMGraph.ini`、`plugins\` 2 个、`skins\` 3 个）；
+- 想直接用：到 [Releases](../../releases) 下载 **`TMJitter_Setup_v*.exe`**，双击 → UAC 点「是」→ 等它自己关掉。
+  安装程序会自动找 TrafficMonitor、写文件、切皮肤、改显示设置、登记自启、重启 TM 并确认延迟图挂上去。
+  不需要解压、不需要手工复制、也不需要右键菜单切皮肤。
+- 卸载：再运行一次同一个 exe，加参数 `--uninstall`。
 - 想自己编译：`pip install ziglang` 后运行 `build.ps1`，详见第 3 节；
 - 想自己出包：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.6.0`，
-  产物在 `dist\`（zip + sha256）。
+  产物在 `dist\`（单文件 setup + zip + sha256）。
 
-包内 `scripts\` 下的两个 `.bat` / `.ps1` 按作者本机路径（`D:\TrafficMonitor_V1.86_x64\TrafficMonitor`）写死，
-他人使用请按第 4 节手动复制，或先改脚本里的 `$dir`。
+> v0.6.0 起不再需要手工复制 7 个文件。v0.5.0 及更早的 zip 只含裸文件，
+> 包内 `scripts\` 的两个 `.bat` / `.ps1` 还把作者本机路径
+> （`D:\TrafficMonitor_V1.86_x64\TrafficMonitor`）写死——这就是「别人下载后不能一键用」的原因，现已删除。
 
 ## 1. 组成
 
@@ -70,7 +73,8 @@
 | `bin/TMGraph.exe` | 叠加层窗口。ICMP 采样（名义 100 ms 一拍，实际节拍见第 2 节）+ 绘制柱状图 / 折线与数字，贴靠在皮肤左侧，鼠标穿透 |
 | `skin/` | 双层皮肤 `皮肤11-抖动`：200×82 逻辑单位，上层留给折线图，下层保留网速 / CPU / 内存 |
 | `bin/TMTest.exe` | 离线自检：加载 DLL、模拟主程序调用、打印各项目数值 |
-| `scripts/` | 部署与重启脚本（需管理员权限） |
+| `bin/TMJitterSetup.exe` | 一键安装 / 卸载（`--uninstall`）。所有文件内嵌在 exe 里，`src/TMSetup.cpp` |
+| `scripts/gen-payload.py` | 把上面这些文件内嵌成 C++ 数组，供 setup 使用 |
 | `tools/` | 调试期用的窗口 / 像素探针脚本（Python，可选） |
 | `docs/` | 效果截图与开发过程记录 |
 
@@ -123,7 +127,40 @@ zig c++ -target x86_64-windows-gnu -O2 -municode -o bin\TMTest.exe src\TMTest.cp
 bin\TMTest.exe bin\TMJitter.dll config
 ```
 
-## 4. 安装（以便携版 `D:\TrafficMonitor_V1.86_x64\TrafficMonitor` 为例）
+## 4. 安装（一键，v0.6.0 起）
+
+双击 `TMJitter_Setup_v*.exe` → UAC 点「是」→ 等 10 秒左右，程序自己关掉就装好了。
+
+它按顺序做这些事：
+
+1. **定位 TrafficMonitor**：运行中的进程 → 安装包所在目录 → `ProgramFiles` / `LOCALAPPDATA` /
+   `APPDATA` / `ProgramData` / 桌面 / 下载 → 扫描各固定盘根目录的 `TrafficMonitor*` → 都找不到才弹目录选择框；
+2. **结束旧实例**（正常关闭优先，超时才强制），避免 `TMGraph.exe` 带着旧参数被插件重新拉起；
+3. **写入 7 个文件**（全部编译在 exe 内部，见 `scripts/gen-payload.py`）：
+
+```
+TrafficMonitor\
+├─ TMGraph.exe                  叠加层（ICMP 采样 + 绘图）
+├─ TMGraph.ini                  首次安装写入；已存在则保留你调过的参数
+├─ plugins\TMJitter.dll         插件
+├─ plugins\TMJitter.ini         首次安装写入；已存在则保留
+└─ skins\皮肤11-抖动\            200×82 双层皮肤（三个文件）
+```
+
+4. **改 `config.ini`**：`skin_selected=皮肤11-抖动`、`show_cpu_memory=true`、
+   `skin_auto_adapt=false`；窗口高度翻倍后若会超出工作区，按 DPI 把 `position_x/position_y`
+   收回屏幕内。原文件备份为 `config.ini.tmjitter.bak`。只做字节级替换，保留 UTF-8 BOM，不碰其它键；
+5. **登记自启**：`HKCU\...\Run\TMGraph`；
+6. **重启 TrafficMonitor**（`ShellExecuteEx`，沿用它的清单提权），等插件把 `TMGraph.exe` 拉起来；
+   6 秒没起来就自己拉一次；最后确认 `TMGraphOverlay` 窗口真的可见才算成功。
+
+失败不静默：窗口里逐条打印进度，出错会说明卡在哪一步；日志追加到 `<TM>\TMJitterSetup.log`。
+
+> **必须与 TrafficMonitor 同权限运行。** TrafficMonitor 的清单要求管理员权限，
+> 它拉起的 `TMGraph.exe` 继承同一级别；不同权限级之间的 z 序调整会被 UIPI 拦截。
+> 因此安装器自身也以管理员身份运行，全程只弹一次 UAC。
+
+### 手动安装（仍然支持，排查用）
 
 ```
 TrafficMonitor\
@@ -131,15 +168,12 @@ TrafficMonitor\
 ├─ TMGraph.ini                  ← config\TMGraph.ini
 ├─ plugins\TMJitter.dll         ← bin\TMJitter.dll
 ├─ plugins\TMJitter.ini         ← config\TMJitter.ini
-└─ skins\皮肤11-抖动\            ← skin\ 下三个文件
+└─ skins\皮肤11-抖动\           ← skin\ 下三个文件
 ```
 
-1. 复制上述文件；
-2. 双击 `scripts\应用抖动皮肤.bat`（会请求管理员权限）——切皮肤、写登录自启项、重启 TrafficMonitor 并拉起折线图；
-3. 只更新折线图代码时，双击 `scripts\重启折线图.bat`（不动 TrafficMonitor，仅替换并重启 `TMGraph.exe`）。
-
-> **必须与 TrafficMonitor 同权限运行。** ICMP 原始套接字需要管理员权限，且不同权限级进程之间的 z 序调整会被 UIPI 拦截。
-> 本机 TrafficMonitor 由计划任务以最高权限启动，所以部署脚本会自行提权。
+复制完在 TM 右键菜单切到 `皮肤11-抖动`（并确认「显示 CPU/内存」处于开启状态），再重启 TM。
+**只复制文件不切皮肤**时，叠加层会贴在旧的 41 单位单层皮肤上：图跑到皮肤上方、
+「最大」飘到面板外——这就是 issue 里那张「只看到一小块」的截图。
 
 ## 5. 配置
 

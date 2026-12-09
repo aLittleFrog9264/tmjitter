@@ -26,3 +26,6 @@ bin/*.ini
 
 # 发布包（由 scripts/make-release.ps1 生成，不纳入版本库）
 dist/
+
+# 内嵌 payload 的中间产物（由 scripts/gen-payload.py 生成）
+build/

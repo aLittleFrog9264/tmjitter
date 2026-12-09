@@ -47,6 +47,32 @@ if (-not $zig) {
     exit 1
 }
 
+# python: 需要能真正执行的解释器（Windows 自带的 Store 别名 python.exe 是空壳，要跳过）
+function Find-Python {
+    if ($env:PYTHON -and (Test-Path $env:PYTHON)) { return $env:PYTHON }
+    foreach ($name in @('python', 'python3', 'py')) {
+        $c = Get-Command $name -ErrorAction SilentlyContinue
+        if (-not $c) { continue }
+        if ($c.Source -like '*WindowsApps*') { continue }
+        try {
+            $out = & $c.Source -c "print('ok')" 2>$null
+            if ($LASTEXITCODE -eq 0 -and "$out".Trim() -eq 'ok') { return $c.Source }
+        } catch { }
+    }
+    # ziglang 装在哪，就找同目录层级的 python
+    $guess = @(
+        "$env:LOCALAPPDATA\Programs\Python\Python*\python.exe",
+        "$env:ProgramFiles\Python*\python.exe",
+        "C:\Python*\python.exe"
+    )
+    foreach ($g in $guess) {
+        $hit = Get-Item $g -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($hit) { return $hit.FullName }
+    }
+    return $null
+}
+$python = Find-Python
+
 $tgt = @('-target', 'x86_64-windows-gnu')
 Write-Host "zig : $zig"
 Write-Host "src : $src"
@@ -64,9 +90,23 @@ Write-Host '[2/3] TMJitter.dll'
 if ($LASTEXITCODE -ne 0) { throw 'TMJitter build failed' }
 
 # 3) offline self-test (loads the DLL, prints every display item value)
-Write-Host '[3/3] TMTest.exe'
+Write-Host '[3/4] TMTest.exe'
 & $zig c++ @tgt -O2 -municode -o "$out\TMTest.exe" "$src\TMTest.cpp" -luser32
 if ($LASTEXITCODE -ne 0) { throw 'TMTest build failed' }
+
+# 4) one-click setup (payload embedded, no sidecar files needed)
+Write-Host '[4/4] TMJitterSetup.exe'
+if (-not $python) { throw 'python not found: need it to embed the payload (set PYTHON=...)' }
+& $python (Join-Path $root 'scripts\gen-payload.py') $root
+if ($LASTEXITCODE -ne 0) { throw 'payload generation failed' }
+$res = Join-Path $root 'build\TMSetup.res'
+& $zig rc /fo $res (Join-Path $src 'TMSetup.rc')
+if ($LASTEXITCODE -ne 0) { throw 'resource (manifest) build failed' }
+
+& $zig c++ @tgt -O2 '-Wl,--subsystem,windows' -o "$out\TMJitterSetup.exe" `
+    "-I$src" (Join-Path $root 'build\payload.cpp') "$src\TMSetup.cpp" $res `
+    -luser32 -lgdi32 -lshell32 -ladvapi32 -lole32
+if ($LASTEXITCODE -ne 0) { throw 'TMJitterSetup build failed' }
 
 Write-Host ''
 Get-ChildItem $out -Include *.exe, *.dll -Recurse -ErrorAction SilentlyContinue |

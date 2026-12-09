@@ -22,9 +22,9 @@
 			<memory x="116" y="61" width="42" align="2" show="1"/>
 			<jitter x="158" y="61" width="42" align="2" show="0"/>
 		</layout_l>
-		<layout_s width="90" height="82">
-			<up x="16" y="42" width="69" align="1" show="1"/>
-			<down x="16" y="61" width="69" align="1" show="1"/>
+		<layout_s width="200" height="82">
+			<up x="15" y="42" width="53" align="1" show="1"/>
+			<down x="15" y="61" width="53" align="1" show="1"/>
 		</layout_s>
 	</layout>
 	<preview width="200" height="220">

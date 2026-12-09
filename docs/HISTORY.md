@@ -248,3 +248,38 @@ hybrid 对数段上界随之变为 90–300 ms；0–90 ms 的低延迟段仍占
 
 回归手段：`TMGraph.exe --snapshot out.bmp` 现输出 6 张用例（主图 / 延迟块 ×3 / 丢包但峰值 350 / 整窗断流），
 覆盖全部显示分支；其中「丢包但峰值 350」专门锁住本轮这条规则。
+
+## v0.6.0 —— 为什么「别人下载后不能一键用」
+
+### 现象
+
+外部用户下载旧包（v0.5.0 及更早）后，实际外观是：延迟图贴在悬浮窗**上方**、
+右侧只剩一个飘在面板外的「最大」，CPU / 内存两格消失。
+也就是「只看到一小块」的那张截图。
+
+### 根因（三条，叠加）
+
+1. **发布包只装裸文件。** zip 里是 `TMGraph.exe` + `plugins\` + `skins\`，
+   安装说明要求人手复制 7 个文件、再右键菜单切皮肤、最后手动重启。
+   绝大多数人只会双击 `TMGraph.exe`——于是叠加层贴在**旧的 41 单位单层皮肤**上：
+   `UpdatePosition()` 判定 `unitsH <= 60` 走单层分支，把上图放到 `r.top - hTotal`，
+   右列数字画在皮肤之外，看起来就是「图跑到上面、最大飘出去」。
+2. **部署脚本写死作者本机路径。** `apply-jitter-skin.ps1` 里 `$dir` 是
+   `D:/TrafficMonitor_V1.86_x64/TrafficMonitor`，`restart-tmgraph.ps1` 指向
+   `TMJitter-src`。别人双击 `.bat` 只会改到不存在的目录，或复制到不存在的位置。
+3. **两份清单都要求管理员权限。** `TrafficMonitor.exe` 自身是 `requireAdministrator`，
+   它拉起的 `TMGraph.exe` 也必须同级，否则 UIPI 会拦掉跨进程 z 序。旧包没有任何
+   提权逻辑，用户以普通权限双击 `TMGraph.exe` 时，要么被 UAC 挡掉，要么层级不对被皮肤盖住。
+
+另外 `skin.xml` 的 `layout_s` 是 90×82：一旦用户关掉「显示 CPU/内存」，
+TrafficMonitor 会切到窄版，叠加层仍按 200 单位算坐标，右列必然错位。
+
+### 修法
+
+- 新增 `src/TMSetup.cpp`：单文件安装器，7 个文件由 `scripts/gen-payload.py` 内嵌进 exe，
+  清单声明 `requireAdministrator`（系统弹一次 UAC），自动定位 TM 目录、写文件、
+  改 `config.ini`（切皮肤 / 开 CPU 内存 / 关皮肤自动适配 / 收回越界位置，保留 UTF-8 BOM）、
+  写 `HKCU\...\Run\TMGraph`、重启 TM、等插件拉起叠加层并校验 `TMGraphOverlay` 可见。
+  失败会逐条说明卡在哪一步，日志写 `<TM>\TMJitterSetup.log`。
+- `layout_s` 由 90×82 改成 200×82，窄版也不再有错位。
+- 删除写死路径的四个部署脚本；`make-release.ps1` 改为产出 `TMJitter_Setup_<ver>.exe`。
