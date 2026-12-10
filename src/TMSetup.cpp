@@ -13,7 +13,9 @@
 //      %LOCALAPPDATA%\Programs\TrafficMonitor），因此机器上没有 TM 也能一键装完；
 //   2. 只在确实需要时才请求管理员权限（目标目录不可写 / TrafficMonitor 无法结束）；
 //   3. 结束旧实例 → 写入 7 个文件 → 改 config.ini（切皮肤、开 CPU/内存、关皮肤自动适配、
-//      必要时把皮肤位置上移让 82 单位高的双层面板留在屏幕内）→ 写开机自启 → 启动 TM；
+//      必要时把皮肤位置上移让 82 单位高的双层面板留在屏幕内）→ 登记开机自启 → 启动 TM；
+//      自启走「最高权限的计划任务」启动 TrafficMonitor，而不是 Run 项直接起 TMGraph：
+//      Run 项拿不到管理员权限，会让叠加层被 UIPI 挡在皮肤之下（v0.6.1 的柱子消失）。
 //   4. 等插件把 TMGraph.exe 拉起（拉不起来就自己拉），并确认叠加层窗口真的出现；
 //   5. TMJitterSetup.exe --uninstall 反向清理。
 
@@ -31,7 +33,7 @@
 
 #define SKIN_DIR      L"皮肤11-抖动"
 #define SKIN_FALLBACK L"皮肤11"
-#define APP_TITLE     L"TMJitter 安装程序 v0.6.1"
+#define APP_TITLE     L"TMJitter 安装程序 v0.6.2"
 
 static wchar_t g_tmDir[MAX_PATH] = L"";
 static wchar_t g_exePath[MAX_PATH] = L"";
@@ -904,27 +906,69 @@ static bool PatchConfig(wchar_t* err, int cch)
 // ---------------------------------------------------------------------------
 // 自启 / 启动
 // ---------------------------------------------------------------------------
-static void SetAutostart(bool on)
+// ---------------------------------------------------------------------------
+// 开机自启
+//
+// v0.6.1 及以前往 HKCU\...\Run 写 TMGraph.exe，这条自启本身就是一个 bug：
+// Run 拉起的进程是 Medium，而 TrafficMonitor 的清单要求管理员权限（永远是 High），
+// UIPI 于是拒绝叠加层插到皮肤之上 —— 表现就是"柱状图和最大延迟整块消失"。
+//
+// v0.6.2 改成：登录时用「最高权限」的计划任务启动 TrafficMonitor，叠加层由插件
+// 在 TM 进程内 CreateProcess 拉起，两者权限天然一致。这也是 Windows 上让提权程序
+// 开机自启且不弹 UAC 的唯一可靠做法（Run 项对 requireAdministrator 的程序无效）。
+// ---------------------------------------------------------------------------
+#define AUTOSTART_TASK L"TMJitter Overlay"
+#define LEGACY_TASK    L"TMGraph"
+
+static void DeleteLegacyAutostart()
 {
+    // 1) v0.6.1 的 Run 项（正是权限错配的来源）
     HKEY k;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                        0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
-        return;
-    if (on)
-    {
-        wchar_t dir[MAX_PATH + 8];
-        lstrcpynW(dir, g_tmDir, MAX_PATH);
-        NormalizeSlashes(dir);                 // --target 可能带正斜杠，统一成反斜杠
-        wchar_t v[MAX_PATH + 8];
-        wsprintfW(v, L"\"%s\\TMGraph.exe\"", dir);
-        RegSetValueExW(k, L"TMGraph", 0, REG_SZ, (const BYTE*)v,
-                       (DWORD)((lstrlenW(v) + 1) * sizeof(wchar_t)));
-    }
-    else
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                      0, KEY_SET_VALUE, &k) == ERROR_SUCCESS)
     {
         RegDeleteValueW(k, L"TMGraph");
+        RegCloseKey(k);
     }
-    RegCloseKey(k);
+    // 2) 更早版本留下的计划任务（常见于指向已删除的旧目录）
+    wchar_t cmd[256];
+    wsprintfW(cmd, L"schtasks /Delete /F /TN \"%s\"", LEGACY_TASK);
+    RunHidden(cmd);
+}
+
+static bool SetAutostart(bool on)
+{
+    if (!on)
+    {
+        wchar_t cmd[512];
+        wsprintfW(cmd, L"schtasks /Delete /F /TN \"%s\"", AUTOSTART_TASK);
+        RunHidden(cmd);                 // 任务不存在也返回非 0，这里不当作失败
+        DeleteLegacyAutostart();
+        return true;
+    }
+
+    DeleteLegacyAutostart();
+
+    wchar_t dir[MAX_PATH];
+    lstrcpynW(dir, g_tmDir, MAX_PATH);
+    NormalizeSlashes(dir);              // --target 可能带正斜杠，计划任务里必须全反斜杠
+
+    // /TR 的值必须自带引号，而整个 /TR 参数又要被引号包住，所以内层引号写成 \"：
+    //   schtasks /Create ... /TR "\"D:\...\TrafficMonitor.exe\"" /SC ONLOGON /RL HIGHEST
+    // schtasks 按 C 运行库规则拆参数，\" 会被还原成字面引号 —— 与手工在命令行里
+    // 敲的效果一致。
+    wchar_t cmd[1024];
+    wsprintfW(cmd,
+              L"schtasks /Create /F /TN \"%s\" /TR \"\\\"%s\\TrafficMonitor.exe\\\"\" "
+              L"/SC ONLOGON /RL HIGHEST",
+              AUTOSTART_TASK, dir);
+    if (!RunHidden(cmd))
+    {
+        // 不当作安装失败：自启登记失败只影响下次开机，本体已经装好了。
+        UiLog(L"  · 计划任务登记失败，开机需手动启动 TrafficMonitor");
+        return false;
+    }
+    return true;
 }
 
 static bool StartTm(wchar_t* err, int cch)
@@ -1117,8 +1161,8 @@ static int DoInstall()
     if (!PatchConfig(err, 512)) { g_failed = true; goto fail; }
 
     UiLog(L"正在登记开机自启…");
-    SetAutostart(true);
-    UiLog(L"  · HKCU\\...\\Run\\TMGraph");
+    if (SetAutostart(true))
+        UiLog(L"  · 计划任务「TMJitter Overlay」：登录时以最高权限启动 TrafficMonitor");
 
     if (g_noStart || !startTm)
     {

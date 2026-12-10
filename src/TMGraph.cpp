@@ -18,6 +18,10 @@
 //      「最大」只看峰值，单点丢包不影响它，只有整窗零回包才「超时」。
 //      把"慢"与"丢"分成两个词是刻意的：都用「超时」会让丢包和拥塞互相掩盖。
 //   3. 把采样写入共享内存 Local\TMGraphPing，供 TMJitter.dll 复用同一份数据。
+//   4. （v0.6.2）每 2 秒比对一次自身与 TrafficMonitor 的完整性级别：自身更低就主动退出，
+//      交给插件以 TM 的权限重新拉起。原因见 IntegrityOk() 上方的注释 ——
+//      UIPI 会静默拒绝低权限进程对高权限窗口的 z 序调整，表现为柱子整块消失。
+//      自检手电筒：TMGraph.exe --ildiag 会把比对结果写进 TMGraph.log。
 
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -102,6 +106,8 @@ static volatile LONG       g_stop = 0;
 static HWND                g_tmWnd = nullptr;
 static DWORD               g_tmPid = 0;
 static int                 g_missCount = 0;
+static int                 g_neverDockCount = 0;   // 连续多少拍没找到 TM（用来收拾开机孤儿实例）
+static ULONGLONG           g_lastIlCheck = 0;       // 上次做完整性级别比对的时间
 static bool                g_loggedDock = false;
 static int                 g_viewMax = -1;          // 折线可见窗内的最大实测延迟；-1 = 窗内没有有效回包
 
@@ -868,6 +874,97 @@ static bool ProcessAlive(DWORD pid)
     return alive;
 }
 
+// ---------------------------------------------------------------------------
+// 完整性级别自检（v0.6.2）
+//
+// 症状：延迟柱状图和右上「最大」整块消失，右下「延迟」还在。
+// 真因：TrafficMonitor.exe 的清单要求管理员权限，出生即 High；
+//       叠加层若是被 HKCU\...\Run 拉起的，出生只有 Medium。
+//       Windows 的 UIPI 规定低完整性进程不得改变高完整性窗口的 z 序，
+//       于是 PlaceAboveSkin() 里的插层和退路 HWND_TOPMOST 全被静默拒绝，
+//       两个窗口一起被皮肤位图盖住，只剩另一个窗口的「延迟」侥幸可见。
+//
+// 本进程没法自我提权：CreateProcessWithTokenW 要 SeImpersonatePrivilege（Medium 没有），
+// ShellExecute "runas" 会每次开机弹 UAC。所以正确做法是「让位重来」——
+// 发现自身 IL 低于 TM 就退出，由 TM 进程内的 TMJitter.EnsureGraph() 用 CreateProcess
+// 重新拉起；子进程继承 TM 的令牌，完整性级别自然对齐。
+// ---------------------------------------------------------------------------
+static DWORD RidFromToken(HANDLE tok)
+{
+    DWORD len = 0;
+    GetTokenInformation(tok, TokenIntegrityLevel, nullptr, 0, &len);
+    if (len == 0) return 0;
+    BYTE* buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, len);
+    if (!buf) return 0;
+    DWORD rid = 0;
+    if (GetTokenInformation(tok, TokenIntegrityLevel, buf, len, &len))
+    {
+        TOKEN_MANDATORY_LABEL* tml = (TOKEN_MANDATORY_LABEL*)buf;
+        if (tml->Label.Sid)
+        {
+            DWORD cnt = (DWORD)*GetSidSubAuthorityCount(tml->Label.Sid);
+            if (cnt > 0)
+            {
+                DWORD* sub = GetSidSubAuthority(tml->Label.Sid, cnt - 1);
+                if (sub) rid = *sub;
+            }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, buf);
+    return rid;
+}
+
+static DWORD IntegrityLevelSelf()
+{
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return 0;
+    DWORD rid = RidFromToken(tok);
+    CloseHandle(tok);
+    return rid;
+}
+
+// 读别人进程的 IL 只需要「读」权限：PROCESS_QUERY_LIMITED_INFORMATION（Vista 起的
+// 受限查询）允许低 IL 进程打开高 IL 进程，令牌的 TOKEN_QUERY 也不受 NO_WRITE_UP 约束。
+static DWORD IntegrityLevelOf(DWORD pid)
+{
+    if (!pid) return 0;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return 0;
+    HANDLE tok = nullptr;
+    DWORD rid = 0;
+    if (OpenProcessToken(p, TOKEN_QUERY, &tok))
+    {
+        rid = RidFromToken(tok);
+        CloseHandle(tok);
+    }
+    CloseHandle(p);
+    return rid;
+}
+
+static void HideBoth()
+{
+    if (g_hwnd && IsWindowVisible(g_hwnd)) ShowWindow(g_hwnd, SW_HIDE);
+    if (g_hwndCell && IsWindowVisible(g_hwndCell)) ShowWindow(g_hwndCell, SW_HIDE);
+}
+
+// 自身权限低于 TM 时返回 false，并已请求退出（让位给 TM 以相同权限重新拉起）。
+// 反过来（自身 High、TM 偏低）不需要处理：UIPI 只拦"向上改"，高改低是允许的。
+static bool IntegrityOk()
+{
+    if (!g_tmPid) return true;
+    DWORD self = IntegrityLevelSelf();
+    DWORD tm   = IntegrityLevelOf(g_tmPid);
+    if (!self || !tm) return true;              // 读不到就不做判断，别误杀
+    if (self >= tm) return true;
+
+    char buf[96];
+    wsprintfA(buf, "exit: integrity mismatch self=0x%x tm=0x%x", (unsigned)self, (unsigned)tm);
+    LogEvent(buf);
+    HideBoth();
+    PostQuitMessage(0);
+    return false;
+}
+
 // 下层「延迟」块的位置：皮肤第 158..200 布局单位那一列，整层高。
 // 缩放用皮肤宽度反算（200 布局单位），高度会因取整差 1px，用宽度更准。
 static void PlaceAboveSkin(HWND h, int x, int y, int w, int hgt, UINT extraFlags);
@@ -980,7 +1077,13 @@ static void PlaceAboveSkin(HWND h, int x, int y, int w, int hgt, UINT extraFlags
         SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         static int fb = 0;
-        if (++fb % 50 == 1) LogEvent("z fallback: topmost");
+        if (++fb % 50 == 1)
+        {
+            // 置顶也没成功，说明不是"锚点选错"，而是权限不够（UIPI 连置顶一起拒）。
+            // 这一行是排查"柱子整块不见了"的唯一线索，别把它当正常现象。
+            LogEvent(IsAboveSkin(h) ? "z fallback: topmost"
+                                    : "z blocked: uipi (integrity mismatch, see --ildiag)");
+        }
     }
 }
 
@@ -1007,15 +1110,38 @@ static void UpdatePosition()
             LogEvent("exit: TrafficMonitor process gone");
             PostQuitMessage(0);
         }
+        // 从来没见过 TM（典型：开机时被 HKCU\...\Run 抢先拉起，而 TM 还没起来）：
+        // 这种孤儿实例没有任何意义，白占一个 TCP/IP 心跳线程；TM 起来后由插件的
+        // 守护以相同权限重新拉起，比在这里硬等更干净。
+        if (g_tmPid == 0 && ++g_neverDockCount > 600)
+        {
+            LogEvent("exit: no TrafficMonitor for 60s (orphan autostart)");
+            PostQuitMessage(0);
+        }
         return;
     }
 
     g_missCount = 0;
+    g_neverDockCount = 0;
+
+    // 权限错配自检：每 2 秒查一次（读令牌，开销小），发现低于 TM 立刻让位退出。
+    // 放在这里而不是只在启动时查一次 —— 开机顺序决定谁先起来，错配可能在任意时刻才成立。
+    {
+        ULONGLONG now = GetTickCount64();
+        if (now - g_lastIlCheck > 2000)
+        {
+            g_lastIlCheck = now;
+            if (!IntegrityOk()) return;      // 已请求退出，本轮不再画
+        }
+    }
 
     if (!g_loggedDock)
     {
         g_loggedDock = true;
-        LogEventF("docked tm_pid", (int)g_tmPid);
+        char buf[80];
+        wsprintfA(buf, "docked tm_pid=%d il_self=0x%x il_tm=0x%x",
+                  (int)g_tmPid, (unsigned)IntegrityLevelSelf(), (unsigned)IntegrityLevelOf(g_tmPid));
+        LogEvent(buf);
     }
 
     RECT r;
@@ -1317,6 +1443,26 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
     LoadConfig();
 
     const wchar_t* cmd = GetCommandLineW();
+
+    // --ildiag：只做一次权限比对，往 TMGraph.log 写一行就退出。
+    // 给"柱子整块不见了"这类问题一个可自证的手电筒（不需要再装调试器）。
+    if (wcsstr(cmd, L"--ildiag"))
+    {
+        HWND tm = FindTmWindow();
+        DWORD tmPid = 0;
+        if (tm) GetWindowThreadProcessId(tm, &tmPid);
+        DWORD self  = IntegrityLevelSelf();
+        DWORD other = tmPid ? IntegrityLevelOf(tmPid) : 0;
+        char buf[192];
+        wsprintfA(buf, "ildiag: self=0x%x tm=0x%x tm_pid=%d verdict=%s",
+                  (unsigned)self, (unsigned)other, (int)tmPid,
+                  (!self || !other) ? "unknown"
+                                    : (self >= other ? "ok"
+                                                     : "would-exit (TM will respawn at its level)"));
+        LogEvent(buf);
+        return 0;
+    }
+
     if (wcsstr(cmd, L"--snapshot"))
     {
         const wchar_t* p = wcsstr(cmd, L"--snapshot");

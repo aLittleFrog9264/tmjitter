@@ -1,5 +1,5 @@
 ﻿# make-release.ps1 —— 生成可上传到 GitHub Release 的产物
-# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.6.1
+# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.6.2
 #       加 -SkipBuild 可跳过编译，直接用 bin\ 现有产物打包
 #
 # 产物（都在 dist\ 下）：
@@ -21,7 +21,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $bin  = Join-Path $root 'bin'
 $dist = Join-Path $root 'dist'
 
-if (-not $Version) { $Version = 'v0.6.1' }
+if (-not $Version) { $Version = 'v0.6.2' }
 
 if (-not $SkipBuild) {
     Write-Host '[1/3] build' -ForegroundColor Cyan
@@ -67,8 +67,11 @@ TMJitter $Version —— TrafficMonitor 延迟柱状图叠加组件
   3. 改 TrafficMonitor 的 config.ini：切到皮肤11-抖动、打开 CPU/内存显示、
      关掉皮肤自动适配；全新安装时把窗口放到工作区右下角；
      原配置备份为 config.ini.tmjitter.bak；
-  4. 写开机自启 HKCU\...\Run\TMGraph，启动（或重启）TrafficMonitor，
-     等插件把 TMGraph.exe 拉起，并确认叠加层窗口真的出现。
+  4. 登记开机自启：计划任务「TMJitter Overlay」，登录时以最高权限启动
+     TrafficMonitor，再由插件把 TMGraph.exe 拉起；启动（或重启）TrafficMonitor，
+     等插件把叠加层拉起来，并确认叠加层窗口真的出现。
+     用计划任务而不是 HKCU\...\Run：Run 项拿不到管理员权限（TrafficMonitor 的清单
+     要求管理员），叠加层会被 UIPI 挡在皮肤之下 —— 那正是 v0.6.1 柱子整块消失的原因。
 
 关于内置的 TrafficMonitor
   - 版本固定为 V1.86 x64，不随上游更新；上游新版见
@@ -87,7 +90,11 @@ TMJitter $Version —— TrafficMonitor 延迟柱状图叠加组件
 
 排错
   - 装了但看不到柱子：看 TrafficMonitor 目录下的 TMGraph.log；
-    出现 z fallback: topmost 属预期（表示跨进程调序被拒，退回置顶）。
+    若出现 z blocked: uipi (integrity mismatch...)，说明叠加层权限低于
+    TrafficMonitor（多半是被 HKCU\...\Run 或旧版安装器拉起的）。v0.6.2 会自动退出
+    并让插件以相同权限重启它，正常 2 秒内恢复。
+  - 想确认权限是否对齐：在 TrafficMonitor 目录运行 TMGraph.exe --ildiag，
+    会往 TMGraph.log 写一行 self / tm 的完整性级别与结论。
   - 目标地址默认 223.5.5.5，可改 TMGraph.ini 的 host（建议改成本地网关
     或本地 DNS，跨运营商会让抖动变大）。
   - 本程序未签名，首次运行可能被 SmartScreen 拦一次，点“更多信息 → 仍要运行”。

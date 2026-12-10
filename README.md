@@ -52,12 +52,14 @@
 
 **v0.6.1 起不需要先装 TrafficMonitor**：安装包里已经带了 V1.86 x64 便携版。
 
+**v0.6.2 修掉了「柱状图与最大延迟整块消失」**，原因与自愈机制见 [第 7 节](#7-已知限制)第一条。
+
 - 想直接用：到 [Releases](../../releases) 下载 **`TMJitter_Setup_v*.exe`**，双击 → UAC 点「是」→ 等它自己关掉。
   安装程序会找 TrafficMonitor（找不到就用内置的解压一份）、写文件、切皮肤、改显示设置、登记自启、
   启动 TM 并确认延迟图挂上去。不需要解压、不需要手工复制、也不需要右键菜单切皮肤。
 - 卸载：再运行一次同一个 exe，加参数 `--uninstall`。
 - 想自己编译：`pip install ziglang` 后运行 `build.ps1`，详见第 3 节；
-- 想自己出包：`scripts\make-release.ps1 -Version v0.6.1`，产物在 `dist\`（单文件 setup + zip + sha256）。
+- 想自己出包：`scripts\make-release.ps1 -Version v0.6.2`，产物在 `dist\`（单文件 setup + zip + sha256）。
 
 > 内置 TrafficMonitor 固定为 **V1.86 x64**，不随上游更新；它是 Zhong Yang 的作品，
 > 许可证为 **Anti-996 License v1.0**（原文见 `assets/LICENSE-TrafficMonitor.txt`，安装时会写入 TM 目录）。
@@ -131,7 +133,7 @@ zig c++ -target x86_64-windows-gnu -O2 -municode -o bin\TMTest.exe src\TMTest.cp
 bin\TMTest.exe bin\TMJitter.dll config
 ```
 
-## 4. 安装（一键，v0.6.1 起零依赖）
+## 4. 安装（一键，v0.6.1 起零依赖；v0.6.2 起自启改用计划任务）
 
 双击 `TMJitter_Setup_v*.exe` → UAC 点「是」→ 等 15 秒左右，程序自己关掉就装好了。
 **机器上完全没有 TrafficMonitor 也可以**，安装包自带 V1.86 x64 便携版（约 1.4 MB，压缩在 exe 里）。
@@ -158,7 +160,9 @@ TrafficMonitor\
 4. **改 `config.ini`**：`skin_selected=皮肤11-抖动`、`show_cpu_memory=true`、
    `skin_auto_adapt=false`；全新安装时把窗口放到工作区右下角，已有安装则只在越界时按 DPI 收回屏幕内。
    原文件备份为 `config.ini.tmjitter.bak`。只做字节级替换，保留 UTF-8 BOM，不碰其它键；
-5. **登记自启**：`HKCU\...\Run\TMGraph`；
+5. **登记自启**：计划任务 **`TMJitter Overlay`**，登录时以**最高权限**启动 TrafficMonitor，
+   叠加层再由插件拉起。同时删掉旧版的 `HKCU\...\Run\TMGraph` 与失效的旧计划任务 `TMGraph`；
+   不用 Run 项的原因见第 7 节「权限错配」。
 6. **启动（或重启）TrafficMonitor**（`CreateProcess`，沿用清单提权），等插件把 `TMGraph.exe` 拉起来；
    6 秒没起来就自己拉一次；最后确认 `TMGraphOverlay` 窗口真的可见才算成功。
 
@@ -265,7 +269,8 @@ TrafficMonitor\
 - **鼠标穿透**：`WS_EX_LAYERED | WS_EX_TRANSPARENT` + `SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA)`，
   缺一不可，否则会挡住皮肤上的悬停提示；
 - **DPI**：按 TrafficMonitor 窗口的实际高度换算，150% 缩放下不错位；
-- **自适应**：TM 窗口消失 30 秒且进程确实退出后才自退，切换皮肤 / 重启 TM 不会误退。
+- **自适应**：TM 窗口消失 30 秒且进程确实退出后才自退，切换皮肤 / 重启 TM 不会误退；
+  从来没见过 TM 的孤儿实例（典型是被 Run 项抢跑）在 60 秒后自退，避免白占一个心跳线程。
 
 未触发悬停时，叠加层与皮肤贴合后的完整外观（300×123 像素，150% 缩放）：
 
@@ -279,7 +284,20 @@ TrafficMonitor\
 
 - 仅 Windows x64，仅针对 TrafficMonitor 1.86 的插件接口与皮肤格式；
 - 皮肤宽度改动后需同步调整 `width_units` 与 `skin/skin.xml` 的 `<jitter>` 布局；
+### 权限错配（v0.6.2 已处理）
+
+- `TrafficMonitor.exe` 的清单要求管理员权限，**永远是 High 完整性**；
+  而经 `HKCU\...\Run` 或普通双击启动的 `TMGraph.exe` 只有 **Medium**。
+  Windows 的 UIPI 规定低完整性进程不得改变高完整性窗口的 z 序，于是
+  「插到皮肤之上」与退路「置顶」都被**静默拒绝** —— 柱状图和「最大」整块被皮肤位图盖住，
+  只剩另一个窗口的「延迟」侥幸可见。绘制代码本身没有问题（用 `PrintWindow` 导出面板自身内容可以证明）。
+- v0.6.2 的处理：叠加层每 2 秒比对一次双方完整性级别，**自身更低就写日志退出**，
+  由插件内的守护以 TM 的权限重新拉起（`CreateProcess` 继承令牌），2 秒内自动恢复；
+  安装器的自启也从 Run 项换成最高权限计划任务，从源头不再产生错配。
+- 自检命令：在 TrafficMonitor 目录运行 `TMGraph.exe --ildiag`，会往 `TMGraph.log` 写一行
+  `self` / `tm` 的完整性级别与结论（`ok` 或 `would-exit`）。
 - `z fallback: topmost` 时，极少数情形下（TM 弹窗已存在且系统拒绝跨进程调序）叠加层会盖住弹窗一瞬；
+  若日志出现 `z blocked: uipi`，说明仍在错配状态；
 - 探针脚本 `tools/*.py` 依赖 `pywin32` / `Pillow`，仅供调试。
 
 ## 8. 开发记录

@@ -290,7 +290,12 @@ static bool ReadSharedSamples(TMPingSample* out, int* outCount)
 // 折线图守护：TMGraph.exe 不在时自动拉起它。
 // 由 TrafficMonitor 进程创建，而 TM 是 GUI 进程、没有控制台，因此拉起的子进程
 // 不挂在任何控制台/终端作业下 —— 关闭 CMD / PowerShell 窗口不会把它带走。
-// 每 10 秒最多检查一次，双实例由 TMGraph 自己的互斥体挡掉，重复拉起无副作用。
+//
+// **这里是叠加层唯一正确的启动者**：子进程继承 TM 的令牌，完整性级别和 TM 一致；
+// 而经过 HKCU\...\Run 启动的实例是 Medium，会被 UIPI 挡住插层（柱子整块消失）。
+// 所以 TMGraph 自己发现权限偏低时会主动退出，由这里重新拉起（见 TMGraph.cpp 的
+// IntegrityOk）。间隔 2 秒：退出到重建之间的空窗足够短，用户几乎看不出来。
+// 双实例由 TMGraph 自己的互斥体挡掉，重复拉起无副作用。
 // ---------------------------------------------------------------------------
 static ULONGLONG g_lastGuardTick = 0;
 
@@ -324,7 +329,7 @@ static void GuardLog(const wchar_t* path, const wchar_t* msg, DWORD err)
 static void EnsureGraph()
 {
     ULONGLONG now = GetTickCount64();
-    if (now - g_lastGuardTick < 10000) return;
+    if (now - g_lastGuardTick < 2000) return;
     g_lastGuardTick = now;
     if (GraphRunning()) return;
 

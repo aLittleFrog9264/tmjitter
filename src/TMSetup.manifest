@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="TMJitterSetup" version="0.6.0.0" processorArchitecture="amd64"/>
+  <assemblyIdentity type="win32" name="TMJitterSetup" version="0.6.2.0" processorArchitecture="amd64"/>
 
   <!-- TrafficMonitor 的清单要求管理员权限；安装器要结束它、写它的目录、再把它拉起来，
        所以自己也声明 requireAdministrator：双击时由系统弹一次 UAC，进程一出生就是高权限，

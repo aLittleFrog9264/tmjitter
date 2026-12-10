@@ -320,3 +320,61 @@ v0.6.0 解决了「一键」，但仍要求机器上先有 TrafficMonitor。用�
 11 个语言文件、13 套皮肤、两个硬件监控 DLL；7 个组件文件到位；
 `config.ini` 为 `skin_selected=皮肤11-抖动 / show_cpu_memory=true / skin_auto_adapt=false`、
 位置 `(2236, 1381)`（工作区右下角）；`TMTest.exe` 在新目录上读出 `TMPING 31~409 ms`、`TMJITTER 36~67`、`TMLOSS 0%`。
+
+## v0.6.2 —— 柱状图与「最大」整块消失：UIPI 与完整性级别
+
+### 症状
+
+悬浮窗只剩右下的「延迟」，上排柱状图与右上「最大」都变成一块纯深蓝；
+`TMGraph.log` 每 5 秒一行 `z fallback: topmost`，偶尔改成 `z blocked: uipi`。
+
+### 排查（先证伪再定位）
+
+1. 用 `PrintWindow` 把叠加窗**自身**的绘制结果导成图片：柱子完整、`最大 29` 正常
+   → 绘制代码没问题，问题在合成/层叠；
+2. 同一时刻屏幕实拍：上半部分纯深蓝 → 确认被皮肤位图盖住；
+3. 枚举两个进程的窗口 z 序：面板 `26`、延迟块 `25`、皮肤 `27` → 面板在皮肤之下；
+4. 读进程令牌：`TrafficMonitor = 0x3000 (High)`、`TMGraph = 0x2000 (Medium)`；
+5. 用受控窗口验证 `SetWindowPos` 的 `hWndInsertAfter` 语义，确认代码方向没错
+   （锚点确实"排在锚点之后"，不是压到皮肤下面）。
+
+### 真因
+
+`TrafficMonitor.exe` 的清单是 `requireAdministrator`，它永远是 High；而 `TMGraph.exe`
+没有清单，权限跟随启动者。安装器把自启写进 `HKCU\...\Run\TMGraph`，开机时由资源管理器
+拉起 → **Medium**。UIPI 规定低完整性进程不得改变高完整性窗口的 z 序，于是
+`SetWindowPos(面板, 锚点)` 与退路的 `HWND_TOPMOST` **都被静默拒绝** ——
+叠加层永远到不了皮肤之上。柱状图与「最大」画在同一块面板窗上，所以一起消失；
+「延迟」是另一个窗口，恰好排在皮肤之上，因此还能显示。
+
+同一个 exe 由插件 `EnsureGraph()` 用 `CreateProcess` 拉起时是 High（继承 TM 令牌），
+这就是"有时正常、有时全没"的原因。
+
+### 修法（让程序自己扛住，而不是靠用户记住不要重复触发）
+
+- `TMGraph.cpp` 新增 `IntegrityOk()`：每 2 秒读一次自身与 TM 的令牌完整性级别，
+  **自身更低就写日志、隐藏两层、`PostQuitMessage` 退出**；
+- 不能自我提权：`CreateProcessWithTokenW` 需要 `SeImpersonatePrivilege`（Medium 没有），
+  `ShellExecute "runas"` 会每次开机弹 UAC。所以选择"让位"——退出后由 TM 进程内的
+  插件守护重新拉起，子进程继承 TM 令牌，级别自然对齐；
+- `TMJitter.cpp` 守护间隔 10 s → **2 s**，退出到重建的空窗几乎不可见；
+- 新增 `TMGraph.exe --ildiag`：只做一次比对，往 `TMGraph.log` 写
+  `self` / `tm` / `verdict`，给这类问题一个不需要调试器的手电筒；
+- `PlaceAboveSkin()` 的退路日志区分两种情况：`z fallback: topmost`（置顶成功）
+  与 `z blocked: uipi`（连置顶都被拒 = 权限错配），停止把后者当正常现象；
+- 孤儿实例：从来没见过 TM 的进程 60 秒后自退（旧自启项会造出这种什么都没干的进程）；
+- `TMSetup.cpp` 自启改为**计划任务 `TMJitter Overlay`**（`ONLOGON` + `RL HIGHEST`）
+  启动 TrafficMonitor，并清理旧 `Run\TMGraph` 与失效任务 `TMGraph`；
+  这样从源头不再产生权限错配，也让"开机就能看到"真正成立（此前 Run 项只起了一个
+  没有 TM 可贴的孤儿叠加层）。
+
+### 验证
+
+- `--ildiag` 在 Medium 会话中对 High 的 TM：`self=0x2000 tm=0x3000 verdict=would-exit`；
+- 用仅改互斥体名的测试构建（避免与在跑的实例抢单例）实跑：日志依次为
+  `start` → `exit: integrity mismatch self=0x2000 tm=0x3000` → `exit: message loop end`，
+  进程确实消失，说明"检测→退出"这条链是通的；
+- 修复前的现场：面板在皮肤之下、柱子不可见；修复后（High 实例）：面板 `26` /
+  延迟块 `25` / 皮肤 `27`，柱状图与 `最大` 都回来了；
+- `schtasks` 命令行用同构探针程序验证参数拆分：`/TR` 收到的是单个参数
+  `"D:\Program Files\TrafficMonitor\TrafficMonitor.exe"`（含引号），与 schtasks 文档要求一致。
