@@ -1,7 +1,8 @@
 # TMJitter
 
 给 [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) 增加**网络延迟柱状图**与**延迟 / 抖动 / 丢包**显示。
-纯 Win32 API 实现，无 MFC / STL 依赖，单文件源码，可由 zig（或任意 MinGW-w64 工具链）编译为 x64 无控制台程序。
+纯 Win32 API 实现，无 MFC / STL 依赖；叠加层、插件、安装器、自检各一个 `.cpp`（共 4 个，约 3600 行），
+可由 zig（或任意 MinGW-w64 工具链）编译为 x64 无控制台程序。
 
 > [!WARNING]
 > **这是一个 AI 辅助写成的第三方小工具，不是官方作品，也不是从零手写的项目。** 详见下一节。
@@ -31,7 +32,8 @@
 - **以自用为主，不做质量承诺。** 参数默认值随版本可能变化，不保证向后兼容；
   作者觉得难看就改，改坏了自己也不知道的概率不为零。生产环境请自行评估。
 - **代码风格是"能跑就行"。** 大量魔法数字、注释密度不均、部分逻辑只为修某个具体现象而加。
-- **不含 TrafficMonitor 本体**，需先自行安装（V1.86 x64 便携版及以上）。
+- **安装包内置 TrafficMonitor V1.86 x64 便携版**（自 v0.6.1 起），所以「装好即用」不需要预装；
+  但**源码编译 / 手工安装**这两条路仍然只产出本组件文件，TrafficMonitor 本体得自备（V1.86 x64 便携版及以上）。
 
 如果你在找一个成熟可靠的延迟显示方案，请优先看
 [TrafficMonitor 官方仓库](https://github.com/zhongyang219/TrafficMonitor) 及其社区皮肤。
@@ -41,7 +43,8 @@
 
 ![运行效果](docs/p_hover.png)
 
-> 上图（v0.5.0 实机，150% 缩放）：左上是延迟柱状图，下方是皮肤原有的网速 / CPU / 内存，
+> 上图是 v0.5.0 实机（150% 缩放）——v0.6.x 只改安装流程与 z 序，图本身的画法没动，所以没重拍：
+> 左上是延迟柱状图，下方是皮肤原有的网速 / CPU / 内存，
 > 右侧一列是「最大」26 与「延迟」24——两者都低于 `slow_show_ms`（默认 400），因此显示具体毫秒数；
 > 越过阈值才饱和为 `400+`，详见第 5 节。
 > 图中浮在上层的是 TrafficMonitor 自带的悬停信息窗；叠加层与皮肤的 z 序压在它之下，所以弹窗不会被遮挡。
@@ -52,14 +55,16 @@
 
 **v0.6.1 起不需要先装 TrafficMonitor**：安装包里已经带了 V1.86 x64 便携版。
 
-**v0.6.2 修掉了「柱状图与最大延迟整块消失」**，原因与自愈机制见 [第 7 节](#7-已知限制)第一条。
+**v0.6.2 修掉了「柱状图与最大延迟整块消失」**，成因与自愈机制见
+[第 7 节「留档：权限错配」](#留档权限错配v062-已修复)。
 
 - 想直接用：到 [Releases](../../releases) 下载 **`TMJitter_Setup_v*.exe`**，双击 → UAC 点「是」→ 等它自己关掉。
   安装程序会找 TrafficMonitor（找不到就用内置的解压一份）、写文件、切皮肤、改显示设置、登记自启、
   启动 TM 并确认延迟图挂上去。不需要解压、不需要手工复制、也不需要右键菜单切皮肤。
 - 卸载：再运行一次同一个 exe，加参数 `--uninstall`。
 - 想自己编译：`pip install ziglang` 后运行 `build.ps1`，详见第 3 节；
-- 想自己出包：`scripts\make-release.ps1 -Version v0.6.2`，产物在 `dist\`（单文件 setup + zip + sha256）。
+- 想自己出包：`scripts\make-release.ps1 -Version v<版本号>`，产物在 `dist\`
+  （单文件 setup + zip，各配一份 `.sha256`）。
 
 > 内置 TrafficMonitor 固定为 **V1.86 x64**，不随上游更新；它是 Zhong Yang 的作品，
 > 许可证为 **Anti-996 License v1.0**（原文见 `assets/LICENSE-TrafficMonitor.txt`，安装时会写入 TM 目录）。
@@ -94,8 +99,10 @@ TrafficMonitor 的皮肤（`skin.xml`）只能按布局贴文本项，**不能�
    （500 ms 延迟约 2 次/秒），图上表现为「停一下、整屏跳一格」。
    **这个「顿」是刻意保留的**：横向推进速度本身就是回包速率的可视化，不做平滑、不补帧、不并发发包。
    代价是可见窗的**时间跨度**并非固定，而是随 RTT 变化（见第 5 节的样本数说明）；
-2. 采样写入共享内存 `Local\TMGraphPing`，插件 `TMJitter.dll` 读取同一份数据，
-   对外提供延迟 / 抖动 / 丢包三个显示项目——**两个进程不会各自 ping 一份**；
+2. 采样写入共享内存 `Local\TMGraphPing`，插件 `TMJitter.dll` **优先**读同一份数据，
+   对外提供延迟 / 抖动 / 丢包三个显示项目——正常路径下两个进程不会各自 ping 一份。
+   只有共享内存打不开时才退化：插件自己按 `plugins\TMJitter.ini` 的 `interval_ms`（默认 200 ms）
+   发 ICMP，所以这种情况下「延迟」块比图慢一拍、抖动仍按同一种算法算（见第 5 节）；
 3. `TMGraph.exe` 创建一个置顶、无激活、鼠标穿透的层窗口，按 `TrafficMonitor 窗口高度 / 41 逻辑单位`
    算出缩放，贴到皮肤左缘外侧并等高等宽绘制。
 
@@ -107,18 +114,21 @@ z 序要求：**TrafficMonitor 悬停弹窗 > 叠加层 > 皮肤窗口**。叠�
 ## 3. 编译
 
 ```powershell
-# 依赖 zig：pip install ziglang
+# 依赖 zig（pip install ziglang）与 Python 3（scripts\gen-payload.py 用）
 powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 ```
 
-产物输出到 `bin\`。脚本会依次编译 `TMGraph.exe`、`TMJitter.dll`、`TMTest.exe`。
-若已把 `zig.exe` 放进 PATH，也可直接手写命令：
+产物输出到 `bin\`，共 4 个目标：`TMGraph.exe`、`TMJitter.dll`、`TMTest.exe`，
+最后 `TMJitterSetup.exe`——它先把组件与内置 TM 压缩包编成 C++ 数组（`build\payload.cpp`），
+再用 `zig rc` 编 RC、链进安装器。若已把 `zig.exe` 放进 PATH，也可直接手写命令：
 
 ```bat
 zig c++ -target x86_64-windows-gnu -O2 -Wl,--subsystem,windows -o bin\TMGraph.exe src\TMGraph.cpp  -lws2_32 -luser32 -lgdi32
 zig c++ -target x86_64-windows-gnu -shared -O2 -fno-exceptions -fno-rtti -o bin\TMJitter.dll src\TMJitter.cpp -lws2_32 -luser32
 zig c++ -target x86_64-windows-gnu -O2 -municode -o bin\TMTest.exe src\TMTest.cpp -luser32
 ```
+
+> 上面三条只出前三个产物；`TMJitterSetup.exe` 依赖 `build\payload.cpp` 这个中间产物，走 `build.ps1` 更省事。
 
 两个容易踩的坑，手写命令时留意（`build.ps1` 已处理）：
 
@@ -254,8 +264,9 @@ TrafficMonitor\
 两块共用同一条饱和阈值：越过 `slow_show_ms` 之后，500 / 600 / 800 在显示上已无决策价值，
 再给精度只会让数字更吵。
 
-`config/TMJitter.ini` 只对插件自身的显示项目生效：`host`、`interval_ms`、`timeout_ms`。
-插件同样读 `TMGraph.ini` 的共享内存数据，两者 host 保持一致即可。
+`config/TMJitter.ini` 只对插件自身生效：`host`、`interval_ms`（默认 **200**）、`timeout_ms`。
+正常工作时它不发包，只读上图那份共享内存；只有读不到时才按这里的 `interval_ms` 自行采样，
+所以它可以比 `TMGraph.ini` 的 100 ms 粗。两处 `host` 保持一致即可。
 
 ## 6. 表现细节
 
@@ -284,21 +295,25 @@ TrafficMonitor\
 
 - 仅 Windows x64，仅针对 TrafficMonitor 1.86 的插件接口与皮肤格式；
 - 皮肤宽度改动后需同步调整 `width_units` 与 `skin/skin.xml` 的 `<jitter>` 布局；
-### 权限错配（v0.6.2 已处理）
+- `z fallback: topmost` 时，极少数情形下（TM 弹窗已存在且系统拒绝跨进程调序）叠加层会盖住弹窗一瞬；
+  日志里若出现 `z blocked: uipi`，说明两个进程的权限级别仍不一致，按下面「权限错配」一节排查；
+- 探针脚本 `tools/*.py` 依赖 `pywin32` / `Pillow`，仅供调试，不参与安装。
 
-- `TrafficMonitor.exe` 的清单要求管理员权限，**永远是 High 完整性**；
+### 留档：权限错配（v0.6.2 已修复）
+
+> 这一节记录的是 **v0.6.1 及更早版本**的故障成因与修法，不是当前版本的待办。
+> 如果你仍在用旧包、或自己把自启改回了 `HKCU\...\Run`，症状会原样复现。
+
+- **成因**：`TrafficMonitor.exe` 的清单要求管理员权限，**永远是 High 完整性**；
   而经 `HKCU\...\Run` 或普通双击启动的 `TMGraph.exe` 只有 **Medium**。
   Windows 的 UIPI 规定低完整性进程不得改变高完整性窗口的 z 序，于是
   「插到皮肤之上」与退路「置顶」都被**静默拒绝** —— 柱状图和「最大」整块被皮肤位图盖住，
   只剩另一个窗口的「延迟」侥幸可见。绘制代码本身没有问题（用 `PrintWindow` 导出面板自身内容可以证明）。
-- v0.6.2 的处理：叠加层每 2 秒比对一次双方完整性级别，**自身更低就写日志退出**，
+- **v0.6.2 的处理**：叠加层每 2 秒比对一次双方完整性级别，**自身更低就写日志退出**，
   由插件内的守护以 TM 的权限重新拉起（`CreateProcess` 继承令牌），2 秒内自动恢复；
   安装器的自启也从 Run 项换成最高权限计划任务，从源头不再产生错配。
-- 自检命令：在 TrafficMonitor 目录运行 `TMGraph.exe --ildiag`，会往 `TMGraph.log` 写一行
+- **自检**：在 TrafficMonitor 目录运行 `TMGraph.exe --ildiag`，会往 `TMGraph.log` 写一行
   `self` / `tm` 的完整性级别与结论（`ok` 或 `would-exit`）。
-- `z fallback: topmost` 时，极少数情形下（TM 弹窗已存在且系统拒绝跨进程调序）叠加层会盖住弹窗一瞬；
-  若日志出现 `z blocked: uipi`，说明仍在错配状态；
-- 探针脚本 `tools/*.py` 依赖 `pywin32` / `Pillow`，仅供调试。
 
 ## 8. 开发记录
 
