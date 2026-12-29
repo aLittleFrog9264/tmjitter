@@ -1,5 +1,5 @@
 ﻿# make-release.ps1 —— 生成可上传到 GitHub Release 的产物
-# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.6.2
+# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.7.0
 #       加 -SkipBuild 可跳过编译，直接用 bin\ 现有产物打包
 #
 # 产物（都在 dist\ 下）：
@@ -21,7 +21,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $bin  = Join-Path $root 'bin'
 $dist = Join-Path $root 'dist'
 
-if (-not $Version) { $Version = 'v0.6.2' }
+if (-not $Version) { $Version = 'v0.7.0' }
 
 if (-not $SkipBuild) {
     Write-Host '[1/3] build' -ForegroundColor Cyan
@@ -53,7 +53,7 @@ TMJitter $Version —— TrafficMonitor 延迟柱状图叠加组件
 
 用法（一步，什么都不用先装）
   双击 $setupName → 若弹 UAC 点“是” → 等它自己关掉（约 15 秒）。
-  悬浮窗会直接变成：延迟柱状图 + 最大/延迟 + 网速 / CPU / 内存。
+  悬浮窗会直接变成：延迟柱状图 + 延迟(上)/最大(下) + 网速 / CPU / 内存。
 
   安装包里已经带了 TrafficMonitor V1.86 x64 便携版：
   机器上没装 TrafficMonitor 也能一键装完，不需要先去下载它。
@@ -66,7 +66,8 @@ TMJitter $Version —— TrafficMonitor 延迟柱状图叠加组件
      skins\皮肤11-抖动 下 3 个）；
   3. 改 TrafficMonitor 的 config.ini：切到皮肤11-抖动、打开 CPU/内存显示、
      关掉皮肤自动适配；全新安装时把窗口放到工作区右下角；
-     原配置备份为 config.ini.tmjitter.bak；
+     原配置备份为 config.ini.tmjitter.bak；若 TM 设为「保存配置到 AppData 目录」
+     （global_cfg.ini 的 portable_mode = false），%APPDATA%\TrafficMonitor\config.ini 同步改写；
   4. 登记开机自启：计划任务「TMJitter Overlay」，登录时以最高权限启动
      TrafficMonitor，再由插件把 TMGraph.exe 拉起；启动（或重启）TrafficMonitor，
      等插件把叠加层拉起来，并确认叠加层窗口真的出现。
@@ -90,6 +91,9 @@ TMJitter $Version —— TrafficMonitor 延迟柱状图叠加组件
 
 排错
   - 装了但看不到柱子：看 TrafficMonitor 目录下的 TMGraph.log；
+    若出现 hide: unsupported skin 90x41 ...，说明 TM 显示的不是本组件的 200x82 皮肤
+    （多半是 TM 停在 AppData 配置模式且那边还是默认皮肤11）；重跑一次本安装器即可，
+    它会同时改写程序目录与 AppData 两份 config.ini；
     若出现 z blocked: uipi (integrity mismatch...)，说明叠加层权限低于
     TrafficMonitor（多半是被 HKCU\...\Run 或旧版安装器拉起的）。v0.6.2 会自动退出
     并让插件以相同权限重启它，正常 2 秒内恢复。

@@ -378,3 +378,45 @@ v0.6.0 解决了「一键」，但仍要求机器上先有 TrafficMonitor。用�
   延迟块 `25` / 皮肤 `27`，柱状图与 `最大` 都回来了；
 - `schtasks` 命令行用同构探针程序验证参数拆分：`/TR` 收到的是单个参数
   `"D:\Program Files\TrafficMonitor\TrafficMonitor.exe"`（含引号），与 schtasks 文档要求一致。
+
+## v0.7.0 —— 开机后长歪：TM 改读 AppData 配置；「延迟 / 最大」上下对调
+
+### 症状（开机自启必现）
+
+悬浮窗只剩一半：柱状图盖在皮肤上半截，右列「最大 / 延迟」浮在面板外，下面只露出半行 `2.31 KB`。
+
+### 排查
+
+1. 实时枚举窗口：`TrafficMonitor` 皮肤窗 `90×41`（虚拟坐标；150% 下物理 `134×61`），
+   `TMGraph` 面板 `90×20`、延迟块 `19×21`——面板宽度与 TM 窗一致、高度只有一半；
+2. `TMGraph` 的贴边公式 `unitsH = hTotal*200/w > 60` 在 90×41 上算出 `91`，**把单层误判成双层**；
+3. 进程路径是 `D:/Program Files\TrafficMonitor\TrafficMonitor.exe`，该目录下 `skins\皮肤11-抖动\skin.xml`
+   确实是 200×82 的新版——但 TM 窗口分明是 90×41，说明它读的不是这份皮肤配置；
+4. 原因在 `global_cfg.ini`：`[config] portable_mode = false` → TM 改读 `%APPDATA%\TrafficMonitor\config.ini`
+   （12-29 01:30 新建的出厂默认：`skin_selected = 皮肤11`、`show_cpu_memory = false`），
+   而安装器 v0.6.2 只改程序目录的 `config.ini`，改的那份自 01:28 之后再没被 TM 读过；
+5. 混合证据：`%APPDATA%\TrafficMonitor\config.ini` 里 `position_x = 2307` 与当前窗口一致，
+   `show_cpu_memory = false` 与 90×41 的 `layout_s` 一致。
+
+### 修法
+
+- **安装器**：`TmConfigInAppData()` 读 `<TM>\global_cfg.ini` 的 `portable_mode`，为 0 时
+  `PatchConfigFile()` 同样处理 `%APPDATA%\TrafficMonitor\config.ini`（不存在就用刚改好的程序目录那份复制垫底），
+  卸载的 `ResetSkinSelection()` 两份一并恢复；
+- **叠加层**：删掉 `hTotal*200/w` 判别式，改用 `GetDpiForWindow(TM 窗口)` 的缩放核对真实像素：
+  `200×82×sc` 双层、`200×41×sc` 旧单层，两者都不是就隐藏两层并写 `hide: unsupported skin WxH`，
+  不再把上半截糊到别的皮肤上（150% 下 90×41 = 134×61，旧公式必误判）；
+- **对调「延迟 / 最大」**：右上改为「延迟」（最新一拍），右下改为「最大」（可见窗峰值）。
+  两块仍分属两个窗口：上格随 `DrawPanel` 画（`FormatLatencyText`），下格由 `DrawMaxCell` 画
+  （`FormatMaxText`，读 `DrawSpark` 每拍重算的 `g_viewMax`）；
+- **快照自检**改为：`out.bmp`（面板：柱状图 + 右上延迟）、`out-max.bmp`（右下最大）、
+  `out-lat-350.bmp` / `out-lat-timeout.bmp`（延迟 350 / 超时）、`out-drop.bmp` + `out-max-drop.bmp`
+  （窗内有丢包但峰值 350 → 最大仍为 350）、`out-blackout.bmp` + `out-max-timeout.bmp`。
+  快照模式里 `DrawMaxCell` 不刷新 `g_viewMax`，所以每个「最大」用例前先画一次面板（实机里两块同一个
+  `WM_TIMER` 成对失效，顺序天然成立）。
+
+### 验证
+
+- `--snapshot` 的 8 张图逐张核对（延迟 400+ / 350 / 超时；最大 400+ / 350 / 超时；丢包不遮蔽峰值）；
+- 本机实跑：修复 AppData 配置并重启 TM 后，窗口恢复 300×123，右上「延迟」、右下「最大」；
+  把 TM 切回「皮肤11」时叠加层隐藏且日志出现 `hide: unsupported skin ...`。

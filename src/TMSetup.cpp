@@ -13,7 +13,9 @@
 //      %LOCALAPPDATA%\Programs\TrafficMonitor），因此机器上没有 TM 也能一键装完；
 //   2. 只在确实需要时才请求管理员权限（目标目录不可写 / TrafficMonitor 无法结束）；
 //   3. 结束旧实例 → 写入 7 个文件 → 改 config.ini（切皮肤、开 CPU/内存、关皮肤自动适配、
-//      必要时把皮肤位置上移让 82 单位高的双层面板留在屏幕内）→ 登记开机自启 → 启动 TM；
+//      必要时把皮肤位置上移让 82 单位高的双层面板留在屏幕内）；TM 若被设为「保存配置到
+//      AppData 目录」，%APPDATA%\TrafficMonitor\config.ini 同步改写（v0.7.0）→
+//      登记开机自启 → 启动 TM；
 //      自启走「最高权限的计划任务」启动 TrafficMonitor，而不是 Run 项直接起 TMGraph：
 //      Run 项拿不到管理员权限，会让叠加层被 UIPI 挡在皮肤之下（v0.6.1 的柱子消失）。
 //   4. 等插件把 TMGraph.exe 拉起（拉不起来就自己拉），并确认叠加层窗口真的出现；
@@ -33,7 +35,7 @@
 
 #define SKIN_DIR      L"皮肤11-抖动"
 #define SKIN_FALLBACK L"皮肤11"
-#define APP_TITLE     L"TMJitter 安装程序 v0.6.2"
+#define APP_TITLE     L"TMJitter 安装程序 v0.7.0"
 
 static wchar_t g_tmDir[MAX_PATH] = L"";
 static wchar_t g_exePath[MAX_PATH] = L"";
@@ -43,6 +45,7 @@ static bool    g_quiet = false;
 static bool    g_elevatedArg = false;
 static bool    g_freshInstall = false;        // 本次由内置包新部署了 TrafficMonitor
 static bool    g_noStart = false;             // --no-start：只写文件，不启动/重启 TM
+static bool    g_noAutostart = false;         // --no-autostart：不碰计划任务（离线验证 / 测试用）
 static HWND    g_ui = nullptr;
 static HWND    g_status = nullptr;
 static HFONT   g_font = nullptr;
@@ -728,12 +731,73 @@ static void BufLine(Buf* b, const char* s, size_t n)
     BufApp(b, "\r\n", 2);
 }
 
-static bool PatchConfig(wchar_t* err, int cch)
+// ---------------------------------------------------------------------------
+// TrafficMonitor 可能读两份 config.ini 里的哪一份，由 程序目录\global_cfg.ini 的
+// [config] portable_mode 决定（就是 TM 设置里的「配置文件保存位置」）：
+//   portable_mode = 1（或缺省）→ <TM 目录>\config.ini
+//   portable_mode = 0          → %APPDATA%\TrafficMonitor\config.ini
+// v0.6.2 及以前只改程序目录那份：一旦 TM 被切到 AppData 模式，那边仍是出厂默认的
+// 「皮肤11」+ 关 CPU/内存，本组件设置的皮肤/显示项等于没生效 —— 开机后看到的是
+// 默认皮肤11（90×41 单层）被按 200 宽定位的叠加层盖掉半截（v0.7.0 修的"开机长歪"）。
+// ---------------------------------------------------------------------------
+static bool TmConfigInAppData(const wchar_t* tmDir)
 {
-    wchar_t path[MAX_PATH], bak[MAX_PATH];
-    wsprintfW(path, L"%s\\config.ini", g_tmDir);
-    wsprintfW(bak, L"%s\\config.ini.tmjitter.bak", g_tmDir);
+    wchar_t g[MAX_PATH];
+    wsprintfW(g, L"%s\\global_cfg.ini", tmDir);
+    HANDLE f = CreateFileW(g, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;   // 没有该文件 = 便携默认
+    // 手写解析，不用 GetPrivateProfileIntW：该文件带 UTF-8 BOM，profile API 认不出 [config] 段。
+    char buf[1024] = "";
+    DWORD rd = 0;
+    ReadFile(f, buf, sizeof(buf) - 1, &rd, nullptr);
+    CloseHandle(f);
+    buf[rd] = 0;
+    const char* p = buf;
+    if (rd >= 3 && (unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
+    bool inCfg = false;
+    while (*p)
+    {
+        const char* s = p;
+        while (*p && *p != '\r' && *p != '\n') p++;
+        size_t len = (size_t)(p - s);
+        while (*p == '\r' || *p == '\n') p++;
+        while (len && (*s == ' ' || *s == '\t')) { s++; len--; }
+        if (len && s[0] == '[')
+        {
+            inCfg = (len >= 8 && strncmp(s, "[config]", 8) == 0);
+            continue;
+        }
+        if (inCfg && len > 14 && strncmp(s, "portable_mode", 13) == 0)
+        {
+            const char* q = s + 13;
+            while (*q == ' ' || *q == '\t') q++;
+            if (*q == '=')
+            {
+                q++;
+                while (*q == ' ' || *q == '\t') q++;
+                // TM 自己写的是 "true" / "false"；也兼容 1 / 0。true/1 = 便携（程序目录），
+                // 其余（false / 0 / 空）= 配置放 AppData。
+                return !(*q == '1' || *q == 't' || *q == 'T');
+            }
+        }
+    }
+    return false;
+}
 
+static bool AppDataConfigPath(wchar_t* out)
+{
+    wchar_t ad[MAX_PATH] = L"";
+    if (!GetEnvironmentVariableW(L"APPDATA", ad, MAX_PATH)) return false;
+    wsprintfW(out, L"%s\\TrafficMonitor\\config.ini", ad);
+    return true;
+}
+
+// 改一份 config.ini：切皮肤 / 开 CPU 内存 / 关自动适配 / 收回越界位置。
+// label 只用于界面与日志，说明改的是哪一份。
+static bool PatchConfigFile(const wchar_t* path, const wchar_t* bak,
+                            const wchar_t* label, wchar_t* err, int cch)
+{
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE)
@@ -896,10 +960,61 @@ static bool PatchConfig(wchar_t* err, int cch)
         UiFmt(L"  · 窗口按工作区右下角放置 (%d, %d)", nx, ny);
     else if (fixPos && (nx != px || ny != py))
         UiFmt(L"  · 皮肤高度翻倍，窗口位置微调为 (%d, %d)", nx, ny);
-    UiFmt(L"  · 已切皮肤：%s，已开启 CPU/内存显示（配置已备份为 config.ini.tmjitter.bak）", SKIN_DIR);
+    UiFmt(L"  · %s：已切皮肤 %s，已开启 CPU/内存显示（原文件备份为 .tmjitter.bak）", label, SKIN_DIR);
 
     HeapFree(GetProcessHeap(), 0, out.data);
     HeapFree(GetProcessHeap(), 0, in);
+    return true;
+}
+
+// 程序目录那份必须存在；若 TM 处于 AppData 模式，再同步改 %APPDATA%\TrafficMonitor\config.ini
+// （不存在就从刚改好的程序目录那份复制一份，避免 TM 先用出厂默认把皮肤改回皮肤11）。
+static void EnsureDirTree(const wchar_t* dir)
+{
+    wchar_t buf[MAX_PATH];
+    lstrcpynW(buf, dir, MAX_PATH);
+    for (wchar_t* p = buf; *p; p++)
+    {
+        if (*p == L'\\' && p != buf + 2)          // 跳过 "C:\" 的根分隔
+        {
+            *p = 0;
+            CreateDirectoryW(buf, nullptr);
+            *p = L'\\';
+        }
+    }
+    CreateDirectoryW(buf, nullptr);
+}
+
+static bool PatchConfig(wchar_t* err, int cch)
+{
+    wchar_t path[MAX_PATH], bak[MAX_PATH];
+    wsprintfW(path, L"%s\\config.ini", g_tmDir);
+    wsprintfW(bak, L"%s\\config.ini.tmjitter.bak", g_tmDir);
+    if (!PatchConfigFile(path, bak, L"程序目录 config.ini", err, cch)) return false;
+
+    if (!TmConfigInAppData(g_tmDir)) return true;
+
+    wchar_t apath[MAX_PATH] = L"";
+    if (!AppDataConfigPath(apath)) return true;
+    if (lstrcmpiW(apath, path) == 0) return true;
+
+    wchar_t adir[MAX_PATH];
+    lstrcpynW(adir, apath, MAX_PATH);
+    wchar_t* slash = wcsrchr(adir, L'\\');
+    if (slash) { *slash = 0; EnsureDirTree(adir); }
+    if (GetFileAttributesW(apath) == INVALID_FILE_ATTRIBUTES)
+    {
+        if (!CopyFileW(path, apath, FALSE))
+        {
+            wsprintfW(err, L"无法创建 %s（错误 %lu）", apath, GetLastError());
+            return false;
+        }
+    }
+
+    wchar_t abak[MAX_PATH];
+    wsprintfW(abak, L"%s\\config.ini.tmjitter.bak", adir);
+    if (!PatchConfigFile(apath, abak, L"AppData config.ini", err, cch)) return false;
+    UiLog(L"  · TrafficMonitor 设为「保存配置到 AppData 目录」，已同步改写 %APPDATA%\\TrafficMonitor\\config.ini");
     return true;
 }
 
@@ -1161,7 +1276,9 @@ static int DoInstall()
     if (!PatchConfig(err, 512)) { g_failed = true; goto fail; }
 
     UiLog(L"正在登记开机自启…");
-    if (SetAutostart(true))
+    if (g_noAutostart)
+        UiLog(L"  · 已跳过（--no-autostart）");
+    else if (SetAutostart(true))
         UiLog(L"  · 计划任务「TMJitter Overlay」：登录时以最高权限启动 TrafficMonitor");
 
     if (g_noStart || !startTm)
@@ -1208,10 +1325,8 @@ static bool MemHas(const char* s, size_t len, const char* needle)
     return false;
 }
 
-static void ResetSkinSelection()
+static void ResetSkinSelectionIn(const wchar_t* cfg)
 {
-    wchar_t cfg[MAX_PATH];
-    wsprintfW(cfg, L"%s\\config.ini", g_tmDir);
     HANDLE f = CreateFileW(cfg, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
@@ -1279,6 +1394,20 @@ static void ResetSkinSelection()
     HeapFree(GetProcessHeap(), 0, b);
 }
 
+// 程序目录与 AppData 两份都恢复（哪份在用就改哪份；另一份不存在时什么也不做）
+static void ResetSkinSelection()
+{
+    wchar_t cfg[MAX_PATH];
+    wsprintfW(cfg, L"%s\\config.ini", g_tmDir);
+    ResetSkinSelectionIn(cfg);
+    if (TmConfigInAppData(g_tmDir))
+    {
+        wchar_t apath[MAX_PATH] = L"";
+        if (AppDataConfigPath(apath) && lstrcmpiW(apath, cfg) != 0)
+            ResetSkinSelectionIn(apath);
+    }
+}
+
 static int DoUninstall()
 {
     wchar_t err[512] = L"";
@@ -1303,7 +1432,7 @@ static int DoUninstall()
     DeleteFileW(bak);
 
     UiLog(L"正在移除开机自启…");
-    SetAutostart(false);
+    if (!g_noAutostart) SetAutostart(false);
 
     UiLog(L"正在恢复皮肤选择…");
     ResetSkinSelection();
@@ -1339,6 +1468,7 @@ static void ParseArgs()
         else if (wcsncmp(p, L"--quiet", 7) == 0) { g_quiet = true; p += 7; }
         else if (wcsncmp(p, L"--elevated", 10) == 0) { g_elevatedArg = true; p += 10; }
         else if (wcsncmp(p, L"--no-start", 10) == 0) { g_noStart = true; p += 10; }
+        else if (wcsncmp(p, L"--no-autostart", 14) == 0) { g_noAutostart = true; p += 14; }
         else if (wcsncmp(p, L"--target", 8) == 0)
         {
             p += 8;
@@ -1401,7 +1531,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
         }
     }
 
-    CreateUi(hInst);
+    if (!g_quiet) CreateUi(hInst);                // --quiet：完全无窗口，仅写日志（离线验证用）
     UiLog(g_uninstall ? L"准备卸载 TMJitter…" : L"准备安装 TMJitter…");
 
     int rc = g_uninstall ? DoUninstall() : DoInstall();

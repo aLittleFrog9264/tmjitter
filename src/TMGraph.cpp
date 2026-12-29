@@ -12,11 +12,12 @@
 //      < 40ms 绿、40~90ms 黄、> 90ms 红；柱宽与滚动速度由 px_per_sample / bar_width 调整。
 //      纵轴上限由 plot_max_ms 决定（默认 200），超过上限的样本一律压到图顶、以红色呈现；
 //      chart=bar 时可选叠一条纯白趋势线（line_width，默认 2px，0=不画）。
-//      **纵轴上限只管图，不管数字**：右侧「最大」与右下角「延迟」都饱和显示——
+//      **纵轴上限只管图，不管数字**：右上「延迟」与右下「最大」都饱和显示——
 //      无数据「--」/ 低于 slow_show_ms（默认 400）给具体毫秒 / 越过则饱和为「400+」。
 //      两块的区别只在「超时」的触发条件：「延迟」看最新一拍，无回包即「超时」；
 //      「最大」只看峰值，单点丢包不影响它，只有整窗零回包才「超时」。
 //      把"慢"与"丢"分成两个词是刻意的：都用「超时」会让丢包和拥塞互相掩盖。
+//      （v0.7.0 起两块上下对调：延迟在上、最大在下；此前是最大在上、延迟在下。）
 //   3. 把采样写入共享内存 Local\TMGraphPing，供 TMJitter.dll 复用同一份数据。
 //   4. （v0.6.2）每 2 秒比对一次自身与 TrafficMonitor 的完整性级别：自身更低就主动退出，
 //      交给插件以 TM 的权限重新拉起。原因见 IntegrityOk() 上方的注释 ——
@@ -93,8 +94,8 @@ static int                 g_thLow = 40;
 static int                 g_thHigh = 90;
 static int                 g_scale = 3;            // 0=线性 1=平方根 2=对数 3=混合（默认；0 在左下角，低延迟贴底）
 
-static HWND                g_hwnd = nullptr;      // 上层：折线 + 「最大」
-static HWND                g_hwndCell = nullptr;  // 下层：接管的「延迟」块
+static HWND                g_hwnd = nullptr;      // 上层：柱状图 + 右上「延迟」
+static HWND                g_hwndCell = nullptr;  // 下层：接管的右下「最大」块
 static HDC                 g_memDC = nullptr;
 static HBITMAP             g_memBmp = nullptr;
 static int                 g_bufW = 0, g_bufH = 0;
@@ -630,7 +631,9 @@ static void DrawSpark(HDC dc, int w, int h)
 }
 
 // ---------------------------------------------------------------------------
-// 整层面板：左侧折线 + 右侧「最大」块（与皮肤下半层的「延迟」块同尺寸）
+// 上层面板：左侧柱状图 + 右上「延迟」块（与皮肤右下「最大」块同尺寸）
+//   位置说明（v0.7.0 起）：右上「延迟」，右下「最大」。此前相反，已按使用习惯对调：
+//   最新一拍的延迟是更常被扫一眼的数字，放在上面；峰值在下。
 // ---------------------------------------------------------------------------
 #define COL_BORDER    RGB(70, 87, 104)
 // 「延迟」「最大」两块：淡蓝底 + 深色标签 + 按阈值着色的数字
@@ -706,6 +709,62 @@ static int LatestLatency()
     return rtt;
 }
 
+// 「延迟」块文案：跟最新一拍走，四态（-- / 具体毫秒 / 400+ / 超时）。
+// 「超时」只表示"等满 timeout_ms 一个字节都没回来"，与"慢"（有回包但 >= slow_show_ms）
+// 是两件不同的事：前者是丢包，后者是拥塞，分开显示才不会被互相掩盖。
+static void FormatLatencyText(wchar_t* buf, COLORREF* col)
+{
+    int lat = LatestLatency();
+    if (g_total <= 0)
+    {
+        lstrcpyW(buf, L"--");                       // 还没采到任何数据
+        *col = SevColor(0);
+    }
+    else if (lat < 0)
+    {
+        lstrcpyW(buf, L"超时");
+        *col = COL_V_RED;
+    }
+    else if (lat >= g_slowShowMs)
+    {
+        wsprintfW(buf, L"%d+", g_slowShowMs);       // 慢到越过阈值：饱和显示，不再区分 500/600/800
+        *col = COL_V_RED;
+    }
+    else
+    {
+        wsprintfW(buf, L"%d", lat);                 // 阈值以内给具体毫秒
+        *col = SevColor(SevOf(lat));
+    }
+}
+
+// 「最大」块文案：可见窗内的最大**实测**延迟，**不判定丢包**。
+// 单点无回包（哪怕窗内出现好几次）都不影响这一块：丢包由「延迟」块（最新一拍）
+// 与插件里的「丢包率」项负责，这里重复播报只会让峰值长期不可见。
+// 只有整窗一个有效回包都没有时才没有"最大"可言，显示「超时」。
+static void FormatMaxText(wchar_t* buf, COLORREF* col)
+{
+    if (g_total <= 0)
+    {
+        lstrcpyW(buf, L"--");
+        *col = SevColor(0);
+    }
+    else if (g_viewMax < 0)
+    {
+        lstrcpyW(buf, L"超时");
+        *col = COL_V_RED;
+    }
+    else if (g_viewMax >= g_slowShowMs)
+    {
+        wsprintfW(buf, L"%d+", g_slowShowMs);
+        *col = COL_V_RED;
+    }
+    else
+    {
+        wsprintfW(buf, L"%d", g_viewMax);
+        *col = SevColor(SevOf(g_viewMax));
+    }
+}
+
 static void DrawPanel(HDC dc, int w, int h)
 {
     RECT all = {0, 0, w, h};
@@ -713,8 +772,8 @@ static void DrawPanel(HDC dc, int w, int h)
     FillRect(dc, &all, bg);
     DeleteObject(bg);
 
-    // 右侧「最大」块：直接按皮肤布局单位取列（158..200），
-    // 与下层「延迟」块（同样按 158*sc 定位）逐像素对齐，
+    // 右上「延迟」块：直接按皮肤布局单位取列（158..200），
+    // 与下层「最大」块（同样按 158*sc 定位）逐像素对齐，
     // 不能再按 h*42/41 反算 —— 那会在 150% 缩放下差 1px，接缝处出现台阶。
     double sc = (double)w / 200.0;
     int cellX = (int)(158.0 * sc + 0.5);
@@ -732,30 +791,11 @@ static void DrawPanel(HDC dc, int w, int h)
 
         wchar_t buf[24];
         COLORREF vcol;
-        if (g_total <= 0)
-        {
-            lstrcpyW(buf, L"--");                       // 还没采到任何数据
-            vcol = SevColor(0);
-        }
-        else if (g_viewMax < 0)
-        {
-            lstrcpyW(buf, L"超时");                     // 整窗一个回包都没有：没有"最大"可言
-            vcol = COL_V_RED;
-        }
-        else if (g_viewMax >= g_slowShowMs)
-        {
-            wsprintfW(buf, L"%d+", g_slowShowMs);       // 慢到越过阈值：饱和显示，不再区分 500/600/800
-            vcol = COL_V_RED;
-        }
-        else
-        {
-            wsprintfW(buf, L"%d", g_viewMax);           // 阈值以内给具体毫秒
-            vcol = SevColor(SevOf(g_viewMax));
-        }
+        FormatLatencyText(buf, &vcol);
 
-        // 与皮肤下半层「延迟」块的标签位置对齐（比视觉居中低约 2px）
+        // 与皮肤下半层「最大」块的标签位置对齐（比视觉居中低约 2px）
         int pad = (int)(h * 0.045 + 0.5);
-        DrawCellText(dc, cellX, w, h, L"最大", buf, vcol, pad);
+        DrawCellText(dc, cellX, w, h, L"延迟", buf, vcol, pad);
     }
 
     // 外框：只补一条左缘，颜色取皮肤左缘的 rgb(57,75,93)。
@@ -768,47 +808,23 @@ static void DrawPanel(HDC dc, int w, int h)
 }
 
 // ---------------------------------------------------------------------------
-// 下层「延迟」块：TrafficMonitor 皮肤里的文字颜色是静态的（skin.xml 里写死），
+// 右下「最大」块：TrafficMonitor 皮肤里的文字颜色是静态的（skin.xml 里写死），
 // 无法按数值变色。所以由本进程在该块位置叠一个同尺寸窗口，整块重绘：
-// 淡蓝底 + 深色「延迟」 + 按阈值着色的毫秒数。皮肤里该块只当备用画面。
+// 淡蓝底 + 深色「最大」 + 按阈值着色的毫秒数。皮肤里该块只当备用画面。
 // ---------------------------------------------------------------------------
-static void DrawLatencyCell(HDC dc, int w, int h)
+static void DrawMaxCell(HDC dc, int w, int h)
 {
     RECT all = {0, 0, w, h};
     HBRUSH bg = CreateSolidBrush(COL_CELL_BG);
     FillRect(dc, &all, bg);
     DeleteObject(bg);
 
-    // 三种状态：无数据「--」/ 无回包「超时」/ 正常数字（>= slow_show_ms 时饱和为「400+」）。
-    // 「超时」只表示"等满 timeout_ms 一个字节都没回来"，与"慢"是两件不同的事：
-    // 前者是丢包，后者是拥塞，分开显示才不会被互相掩盖。
-    bool hasData = (g_total > 0);
-    int lat = LatestLatency();
     wchar_t buf[24];
     COLORREF col;
-    if (!hasData)
-    {
-        lstrcpyW(buf, L"--");
-        col = SevColor(0);
-    }
-    else if (lat < 0)
-    {
-        lstrcpyW(buf, L"超时");
-        col = COL_V_RED;
-    }
-    else if (lat >= g_slowShowMs)
-    {
-        wsprintfW(buf, L"%d+", g_slowShowMs);
-        col = COL_V_RED;
-    }
-    else
-    {
-        wsprintfW(buf, L"%d", lat);
-        col = SevColor(SevOf(lat));
-    }
+    FormatMaxText(buf, &col);
 
     int pad = (int)(h * 0.045 + 0.5);
-    DrawCellText(dc, 0, w, h, L"延迟", buf, col, pad);
+    DrawCellText(dc, 0, w, h, L"最大", buf, col, pad);
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,6 +1105,23 @@ static void PlaceAboveSkin(HWND h, int x, int y, int w, int hgt, UINT extraFlags
 
 
 
+// 取窗口所在显示器的 DPI（Win10 1607+ 的 GetDpiForWindow）。
+// 取不到（老系统）返回 0，调用方退回「按宽 200 单位反算」的旧估算。
+typedef UINT(WINAPI* PFN_GetDpiForWindowT)(HWND);
+static int WindowDpi(HWND h)
+{
+    static PFN_GetDpiForWindowT s_fn = nullptr;
+    static bool s_inited = false;
+    if (!s_inited)
+    {
+        s_inited = true;
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        if (u) s_fn = (PFN_GetDpiForWindowT)(void*)GetProcAddress(u, "GetDpiForWindow");
+    }
+    if (!s_fn || !h) return 0;
+    return (int)s_fn(h);
+}
+
 static void UpdatePosition()
 {
     if (g_tmWnd && !IsWindow(g_tmWnd)) g_tmWnd = nullptr;
@@ -1155,22 +1188,52 @@ static void UpdatePosition()
         return;
     }
 
-    // 皮肤是 200x82 的双层：上半层由本窗口整块重绘（折线 + 最大），
-    // 下半层是皮肤自己的网速/CPU/内存/延迟那一排。
+    // 皮肤是 200x82 的双层：上半层由本窗口整块重绘（柱状图 + 右上「延迟」），
+    // 下半层是皮肤自己的网速 / CPU / 内存那一排，右下角那一格由 g_hwndCell 接管成「最大」。
     // 两层都在皮肤窗口的矩形"里面"，所以鼠标压上去时能穿透到底下的皮肤 ——
     // TM 的信息弹窗是靠"鼠标在皮肤窗口内"触发的，压在窗口外面就永远不会弹。
     int w      = r.right - r.left;
     int hTotal = r.bottom - r.top;
     if (w < 8 || hTotal < 8) return;
 
-    // 皮肤有两种：200x82 的双层（上面那排由本窗口画）和原来的 200x41 单层。
-    // 用"宽度换算出的布局单位高度"判断，两种都能自适应 —— 换回旧皮肤也不会变形。
-    double unitsH = (double)hTotal * 200.0 / (double)w;
-    double sc = (double)w / 200.0;
+    // 皮肤形态识别（v0.7.0）：
+    // 旧写法用 unitsH = hTotal * 200 / w > 60 判断"是否双层"，前提是皮肤宽度恒为 200 单位。
+    // 一旦 TrafficMonitor 实际显示的不是本组件的 200×82 皮肤，这个式子就会说谎：
+    //   典型：TM 把配置存到了 %APPDATA%\TrafficMonitor\config.ini，那份默认配置是
+    //   「皮肤11」90×41 单层且关掉了 CPU/内存显示 —— unitsH = 41*200/90 = 91 > 60，
+    //   叠加层于是把上半排糊到 41 高的皮肤上、把数字块贴到面板右侧，屏幕上是
+    //   「柱状图盖住半行网速、延迟/最大浮在面板外」。
+    // 改为按真实像素核对：DPI 缩放 sc 下，200×82 必为 200sc × 82sc，旧单层 200×41 必为
+    // 200sc × 41sc；两者都不是就隐藏两层并写一次日志 —— 宁可没有图，也不画错位的东西。
+    int dpi = WindowDpi(g_tmWnd);
+    double sc = (dpi > 0) ? (double)dpi / 96.0 : (double)w / 200.0;   // 1 布局单位 = 多少物理像素
+    int tol = (int)(3.0 * sc + 0.5);
+    if (tol < 2) tol = 2;
+    int expW   = (int)(200.0 * sc + 0.5);
+    int expH82 = (int)(82.0 * sc + 0.5);
+    int expH41 = (int)(41.0 * sc + 0.5);
+    bool wOk    = (w >= expW - tol && w <= expW + tol);
+    bool dual   = wOk && (hTotal >= expH82 - tol && hTotal <= expH82 + tol);
+    bool single = wOk && !dual && (hTotal >= expH41 - tol && hTotal <= expH41 + tol);
+
+    if (!dual && !single)
+    {
+        if (IsWindowVisible(g_hwnd)) ShowWindow(g_hwnd, SW_HIDE);
+        if (g_hwndCell && IsWindowVisible(g_hwndCell)) ShowWindow(g_hwndCell, SW_HIDE);
+        static int s_lastW = 0, s_lastH = 0;
+        if (w != s_lastW || hTotal != s_lastH)
+        {
+            s_lastW = w; s_lastH = hTotal;
+            char buf[160];
+            wsprintfA(buf, "hide: unsupported skin %dx%d (dpi=%d); need 200x82 or 200x41, overlay hidden",
+                      w, hTotal, dpi);
+            LogEvent(buf);
+        }
+        return;
+    }
 
     int hRow, y;
     int cellY, cellH;
-    bool dual = unitsH > 60.0;
     if (dual)
     {
         hRow  = hTotal / 2;
@@ -1186,7 +1249,6 @@ static void UpdatePosition()
         cellY = r.top;
         cellH = hTotal;
     }
-    (void)sc;
 
     // 每拍都重新插一次（位置+z 序）：位置是为了拖动跟手，z 序是为了
     // 始终紧贴在皮肤正上方 —— 皮肤上面跳出提示框/设置框时，它们也在我们上面。
@@ -1261,7 +1323,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (hwnd == g_hwndCell)
             {
                 EnsureBackbufferCell(w, h);
-                DrawLatencyCell(g_memDC2, w, h);
+                DrawMaxCell(g_memDC2, w, h);
                 BitBlt(dc, 0, 0, w, h, g_memDC2, 0, 0, SRCCOPY);
             }
             else
@@ -1337,6 +1399,15 @@ static void SaveSurface(const wchar_t* path, int w, int h, RenderFn fn)
     ReleaseDC(nullptr, screen);
 }
 
+static void SnapOut(wchar_t* out, const wchar_t* path, const wchar_t* suffix)
+{
+    lstrcpyW(out, path);
+    wchar_t* dot = wcsrchr(out, L'.');
+    const wchar_t* bs = wcsrchr(out, L'\\');
+    if (dot && (!bs || dot > bs)) lstrcpyW(dot, suffix);
+    else                          lstrcatW(out, suffix);
+}
+
 static void SnapshotMode(const wchar_t* path)
 {
     ULONGLONG t = GetTickCount64();
@@ -1351,42 +1422,33 @@ static void SnapshotMode(const wchar_t* path)
         if (i >= 420 && i < 433)  rtt = 95 + (i % 70);        // 黄 / 红 过渡
         if (i >= 460 && i < 467)  rtt = 48 + (i % 25);        // 黄
         if (i >= 490 && i < 501)  rtt = 260 + (i % 200);
-        if (i == TMPING_MAX_SAMPLES - 1) rtt = 430;           // 越过 400 → 两块都应显示「400+」
+        if (i == TMPING_MAX_SAMPLES - 1) rtt = 430;           // 越过 400 → 「延迟」显示「400+」
         PushSample(t + i * 100, rtt);
     }
 
-    int w = 300, h = 61;        // 200×41 布局单位 @150%
-    SaveSurface(path, w, h, DrawPanel);
+    // 上层面板（200×41 布局单位 @150% = 300×61）：柱状图 + 右上「延迟」
+    SaveSurface(path, 300, 61, DrawPanel);
 
-    // 额外输出「延迟」块（42×41 布局单位 @150% = 63×61），
-    // 用于核对「超时」二字在该宽度下是否被裁切
+    // 右下「最大」块（42×41 布局单位 @150% = 63×61），
+    // 用于核对「超时」二字在该宽度下是否被裁切；此时可见窗峰值 430 → 「400+」
     wchar_t cp[MAX_PATH];
-    lstrcpyW(cp, path);
-    wchar_t* dot = wcsrchr(cp, L'.');
-    const wchar_t* bs = wcsrchr(cp, L'\\');
-    if (dot && (!bs || dot > bs)) lstrcpyW(dot, L"-cell.bmp");
-    else                          lstrcatW(cp, L"-cell.bmp");
-    SaveSurface(cp, 63, 61, DrawLatencyCell);
+    SnapOut(cp, path, L"-max.bmp");
+    SaveSurface(cp, 63, 61, DrawMaxCell);
 
-    // 补一张阈值以内：350ms → 「延迟」必须仍是具体数字「350」，不能被饱和掉
+    // 阈值以内：最新一拍 350ms → 右上「延迟」必须是具体数字「350」，不能被饱和掉
     PushSample(t + (unsigned long long)(TMPING_MAX_SAMPLES - 1) * 100 + 50, 350);
     wchar_t cpm[MAX_PATH];
-    lstrcpyW(cpm, path);
-    dot = wcsrchr(cpm, L'.');
-    bs = wcsrchr(cpm, L'\\');
-    if (dot && (!bs || dot > bs)) lstrcpyW(dot, L"-cell-mid.bmp");
-    else                          lstrcatW(cpm, L"-cell-mid.bmp");
-    SaveSurface(cpm, 63, 61, DrawLatencyCell);
+    SnapOut(cpm, path, L"-lat-350.bmp");
+    SaveSurface(cpm, 300, 61, DrawPanel);          // 该帧同时刷新 g_viewMax = 350
+    wchar_t cpm2[MAX_PATH];
+    SnapOut(cpm2, path, L"-max-350.bmp");
+    SaveSurface(cpm2, 63, 61, DrawMaxCell);
 
-    // 再补一张：最新样本无回包 → 「延迟」必须显示「超时」
+    // 最新样本无回包 → 右上「延迟」必须显示「超时」（右下「最大」不受单点丢包影响）
     PushSample(t + (unsigned long long)TMPING_MAX_SAMPLES * 100 + 1, -1);
-    wchar_t cp2[MAX_PATH];
-    lstrcpyW(cp2, path);
-    dot = wcsrchr(cp2, L'.');
-    bs = wcsrchr(cp2, L'\\');
-    if (dot && (!bs || dot > bs)) lstrcpyW(dot, L"-timeout.bmp");
-    else                          lstrcatW(cp2, L"-timeout.bmp");
-    SaveSurface(cp2, 63, 61, DrawLatencyCell);
+    wchar_t cpt[MAX_PATH];
+    SnapOut(cpt, path, L"-lat-timeout.bmp");
+    SaveSurface(cpt, 300, 61, DrawPanel);
 
     // 关键回归：窗内**有**丢包但峰值只有 350 → 「最大」必须显示「350」，不能变成「超时」。
     // 老规则是"窗内出现一个无回包就整块「超时」"，会在 2% 丢包时遮蔽一半以上时间的峰值。
@@ -1395,24 +1457,24 @@ static void SnapshotMode(const wchar_t* path)
         int rtt = (i == 55) ? -1 : 350;                        // 倒数第 6 个样本丢包
         PushSample(t + (unsigned long long)(TMPING_MAX_SAMPLES + 200 + i) * 100, rtt);
     }
+    // 先画一次面板：g_viewMax 在 DrawSpark 里按可见窗重算，DrawMaxCell 只读它。
+    // 实机里两块由同一个 WM_TIMER 成对失效，顺序天然成立；快照模式需手动补这一拍。
+    wchar_t cpd0[MAX_PATH];
+    SnapOut(cpd0, path, L"-drop.bmp");
+    SaveSurface(cpd0, 300, 61, DrawPanel);
     wchar_t cpd[MAX_PATH];
-    lstrcpyW(cpd, path);
-    dot = wcsrchr(cpd, L'.');
-    bs = wcsrchr(cpd, L'\\');
-    if (dot && (!bs || dot > bs)) lstrcpyW(dot, L"-drop.bmp");
-    else                          lstrcatW(cpd, L"-drop.bmp");
-    SaveSurface(cpd, 300, 61, DrawPanel);
+    SnapOut(cpd, path, L"-max-drop.bmp");
+    SaveSurface(cpd, 63, 61, DrawMaxCell);
 
-    // 再补一张：整窗无回包 → 「最大」与「延迟」都必须是「超时」，不能出现被 timeout_ms 填出来的数字
+    // 整窗无回包 → 「延迟」与「最大」都必须是「超时」，不能出现被 timeout_ms 填出来的数字
     for (int i = 0; i < 80; i++)
         PushSample(t + (unsigned long long)(TMPING_MAX_SAMPLES + 10 + i) * 100, -1);
     wchar_t cp3[MAX_PATH];
-    lstrcpyW(cp3, path);
-    dot = wcsrchr(cp3, L'.');
-    bs = wcsrchr(cp3, L'\\');
-    if (dot && (!bs || dot > bs)) lstrcpyW(dot, L"-blackout.bmp");
-    else                          lstrcatW(cp3, L"-blackout.bmp");
+    SnapOut(cp3, path, L"-blackout.bmp");
     SaveSurface(cp3, 300, 61, DrawPanel);
+    wchar_t cp4[MAX_PATH];
+    SnapOut(cp4, path, L"-max-timeout.bmp");
+    SaveSurface(cp4, 63, 61, DrawMaxCell);
 }
 
 // ---------------------------------------------------------------------------
