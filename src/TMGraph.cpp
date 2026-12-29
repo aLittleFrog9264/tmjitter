@@ -23,6 +23,8 @@
 //      交给插件以 TM 的权限重新拉起。原因见 IntegrityOk() 上方的注释 ——
 //      UIPI 会静默拒绝低权限进程对高权限窗口的 z 序调整，表现为柱子整块消失。
 //      自检手电筒：TMGraph.exe --ildiag 会把比对结果写进 TMGraph.log。
+//   5. （v0.7.1）两层窗口的 alpha 每拍与 TM 主窗的 LWA_ALPHA 对齐，TM 的「透明度」
+//      设置对柱状图 / 数字块同样生效，不会出现上半截比下半截更黑。
 
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -1122,6 +1124,29 @@ static int WindowDpi(HWND h)
     return (int)s_fn(h);
 }
 
+// 让两层叠加窗跟 TrafficMonitor 主窗同样透明（v0.7.1）。
+// TM 主窗是 WS_EX_LAYERED + LWA_ALPHA（设置里的「透明度」：100 → 255，80 → 204）。
+// 我们若固定 255，叠在上面的柱状图面板和「延迟/最大」块就比下面的皮肤更实、发黑 ——
+// v0.7.0 之前 TM 的配置在程序目录（模板里 transparency = 100）所以看不出来；
+// TM 改读 AppData 默认配置（transparency = 80）后，上半截明显比下半截深。
+// 直接读 TM 主窗当前 alpha 同步过来：TM 里改透明度，叠加层跟着变，永远一致。
+static void ApplySameAlpha()
+{
+    static int s_last = -1;
+    int alpha = 255;
+    if (g_tmWnd && IsWindow(g_tmWnd))
+    {
+        BYTE a = 0;
+        DWORD key = 0, flags = 0;
+        if (GetLayeredWindowAttributes(g_tmWnd, &key, &a, &flags) && (flags & LWA_ALPHA) && a > 0)
+            alpha = (int)a;
+    }
+    if (alpha == s_last) return;
+    s_last = alpha;
+    if (g_hwnd)     SetLayeredWindowAttributes(g_hwnd, 0, (BYTE)alpha, LWA_ALPHA);
+    if (g_hwndCell) SetLayeredWindowAttributes(g_hwndCell, 0, (BYTE)alpha, LWA_ALPHA);
+}
+
 static void UpdatePosition()
 {
     if (g_tmWnd && !IsWindow(g_tmWnd)) g_tmWnd = nullptr;
@@ -1252,6 +1277,7 @@ static void UpdatePosition()
 
     // 每拍都重新插一次（位置+z 序）：位置是为了拖动跟手，z 序是为了
     // 始终紧贴在皮肤正上方 —— 皮肤上面跳出提示框/设置框时，它们也在我们上面。
+    ApplySameAlpha();                       // 透明度对齐 TM 主窗（TM 设置里改透明度也能跟上）
     PlaceAboveSkin(g_hwnd, r.left, y, w, hRow, SWP_SHOWWINDOW);
     if (g_hwndCell) PositionCell(r, w, hRow, cellY, cellH);
 }

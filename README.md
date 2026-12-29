@@ -66,6 +66,11 @@
 遇到不认识的皮肤就隐藏自己并写日志，不再画错位画面。详见
 [第 7 节「留档：配置位置错配」](#留档配置位置错配v070-已修复)。
 
+**v0.7.1** 修掉 v0.7.0 在 AppData 默认配置下暴露的两处观感回归：叠加层两层窗口的透明度
+每拍与 TrafficMonitor 主窗（`LWA_ALPHA`）对齐，不再出现「上半截比下半截更实、发黑」；
+安装器把 `speed_short_mode = true` 一并写进 `config.ini`，网速不再以长格式 `13.83 KB/s`
+向左溢出盖住皮肤位图上的箭头图标。
+
 - 想直接用：到 [Releases](../../releases) 下载 **`TMJitter_Setup_v*.exe`**，双击 → UAC 点「是」→ 等它自己关掉。
   安装程序会找 TrafficMonitor（找不到就用内置的解压一份）、写文件、切皮肤、改显示设置、登记自启、
   启动 TM 并确认延迟图挂上去。不需要解压、不需要手工复制、也不需要右键菜单切皮肤。
@@ -178,7 +183,9 @@ TrafficMonitor\
 ```
 
 4. **改 `config.ini`**：`skin_selected=皮肤11-抖动`、`show_cpu_memory=true`、
-   `skin_auto_adapt=false`；全新安装时把窗口放到工作区右下角，已有安装则只在越界时按 DPI 收回屏幕内。
+   `speed_short_mode=true`（网速栏按短格式 `3.2 K/s` 设计，长格式 `13.83 KB/s` 比格子还宽，
+   会向左盖住皮肤位图上的箭头图标）、`skin_auto_adapt=false`；全新安装时把窗口放到工作区右下角，
+   已有安装则只在越界时按 DPI 收回屏幕内。
    原文件备份为 `config.ini.tmjitter.bak`。只做字节级替换，保留 UTF-8 BOM，不碰其它键。
    若 `<TM>\global_cfg.ini` 的 `portable_mode = false`（TM 设置里选了「保存配置到 AppData 目录」），
    则 `%APPDATA%\TrafficMonitor\config.ini` 同步改写（不存在就先从改好的程序目录那份复制一份），
@@ -296,6 +303,9 @@ TrafficMonitor\
 - **DPI**：用 `GetDpiForWindow(TM 窗口)` 得到缩放系数，按 `200×82 × dpi/96`（或旧单层 `200×41 × dpi/96`）
   核对窗口像素尺寸；对不上说明 TM 显示的不是本组件皮肤，两层直接隐藏并在 `TMGraph.log` 写
   `hide: unsupported skin WxH`，不会把柱状图画到别的皮肤上；
+- **透明度**：两层窗口每拍用 `GetLayeredWindowAttributes(TM 主窗)` 读出 TM 当前的 `LWA_ALPHA`
+  并同步过去（TM 设置里「透明度」100 → alpha 255，80 → 204）。TM 里改透明度，柱状图与数字块
+  跟着一起变，不会出现上半截比下半截更黑；
 - **自适应**：TM 窗口消失 30 秒且进程确实退出后才自退，切换皮肤 / 重启 TM 不会误退；
   从来没见过 TM 的孤儿实例（典型是被 Run 项抢跑）在 60 秒后自退，避免白占一个心跳线程。
 
@@ -354,6 +364,11 @@ TrafficMonitor\
      像素尺寸：`200×82×dpi/96` 才算双层、`200×41×dpi/96` 才算旧单层，两者都不是就隐藏两层并写一行
      `hide: unsupported skin 90x41 (dpi=144); need 200x82 or 200x41, overlay hidden`；
   3. 以后即使 TM 又被切到别的配置/皮肤，屏幕上最多是没有图，不会出现错位的半截画面。
+- **v0.7.1 补的两处**：①叠加层两层窗口固定 alpha 255，而 TM 在 AppData 默认配置下
+  `transparency = 80`（alpha 204）→ 上半截比下半截更实、发黑；改为每拍读 TM 主窗的
+  `LWA_ALPHA` 同步。②AppData 默认配置 `speed_short_mode = false`，网速变成 `13.83 KB/s`，
+  超出 `up/down` 格子的 53 单位宽度，向左溢出盖住皮肤位图上的箭头；安装器改为强制
+  `speed_short_mode = true`（模板 `config-fresh.ini` 本来就是 true，只有 TM 自建的默认配置是 false）。
 
 ## 8. 开发记录
 

@@ -35,7 +35,7 @@
 
 #define SKIN_DIR      L"皮肤11-抖动"
 #define SKIN_FALLBACK L"皮肤11"
-#define APP_TITLE     L"TMJitter 安装程序 v0.7.0"
+#define APP_TITLE     L"TMJitter 安装程序 v0.7.1"
 
 static wchar_t g_tmDir[MAX_PATH] = L"";
 static wchar_t g_exePath[MAX_PATH] = L"";
@@ -853,7 +853,7 @@ static bool PatchConfigFile(const wchar_t* path, const wchar_t* bak,
     if (!out.data) { HeapFree(GetProcessHeap(), 0, in); wsprintfW(err, L"内存不足"); return false; }
 
     bool inConfig = false, inSkins = false;
-    bool gotSkin = false, gotCpu = false, gotAdapt = false;
+    bool gotSkin = false, gotCpu = false, gotAdapt = false, gotShort = false;
     bool gotPx = false, gotPy = false;
 
     while (*p)
@@ -871,10 +871,11 @@ static bool PatchConfigFile(const wchar_t* path, const wchar_t* bak,
 
         if (isSection)
         {
-            if (inConfig && (!gotSkin || !gotCpu))
+            if (inConfig && (!gotSkin || !gotCpu || !gotShort))
             {
                 if (!gotSkin) { BufApp(&out, "skin_selected = ", 16); BufApp(&out, skin_utf8, strlen(skin_utf8)); BufApp(&out, "\r\n", 2); }
                 if (!gotCpu) BufLine(&out, "show_cpu_memory = true", 22);
+                if (!gotShort) BufLine(&out, "speed_short_mode = true", 23);
                 inConfig = false;
             }
             if (inSkins && !gotAdapt)
@@ -900,6 +901,14 @@ static bool PatchConfigFile(const wchar_t* path, const wchar_t* bak,
         {
             BufLine(&out, "show_cpu_memory = true", 22);
             gotCpu = true;
+            continue;
+        }
+        if (KeyIs(t, "speed_short_mode"))
+        {
+            // 网速栏按短格式（3.2 K/s）设计：长格式 "13.83 KB/s" 比 53 单位宽的格子还宽，
+            // 会向左溢出盖住皮肤位图上的箭头图标。TM 的出厂默认是 false，必须打开（v0.7.1）。
+            BufLine(&out, "speed_short_mode = true", 23);
+            gotShort = true;
             continue;
         }
         if (KeyIs(t, "skin_auto_adapt"))
@@ -931,10 +940,11 @@ static bool PatchConfigFile(const wchar_t* path, const wchar_t* bak,
         BufLine(&out, start, len);
     }
 
-    if (inConfig && (!gotSkin || !gotCpu))
+    if (inConfig && (!gotSkin || !gotCpu || !gotShort))
     {
         if (!gotSkin) { BufApp(&out, "skin_selected = ", 16); BufApp(&out, skin_utf8, strlen(skin_utf8)); BufApp(&out, "\r\n", 2); }
         if (!gotCpu) BufLine(&out, "show_cpu_memory = true", 22);
+        if (!gotShort) BufLine(&out, "speed_short_mode = true", 23);
     }
     if (inSkins && !gotAdapt) BufLine(&out, "skin_auto_adapt = false", 23);
     if (fixPos && !gotPx) { char nb[64]; char num[32]; _itoa(nx, num, 10); int n = wsprintfA(nb, "position_x = %s", num); BufLine(&out, nb, (size_t)n); }
@@ -960,7 +970,7 @@ static bool PatchConfigFile(const wchar_t* path, const wchar_t* bak,
         UiFmt(L"  · 窗口按工作区右下角放置 (%d, %d)", nx, ny);
     else if (fixPos && (nx != px || ny != py))
         UiFmt(L"  · 皮肤高度翻倍，窗口位置微调为 (%d, %d)", nx, ny);
-    UiFmt(L"  · %s：已切皮肤 %s，已开启 CPU/内存显示（原文件备份为 .tmjitter.bak）", label, SKIN_DIR);
+    UiFmt(L"  · %s：已切皮肤 %s，已开启 CPU/内存显示与网速短格式（原文件备份为 .tmjitter.bak）", label, SKIN_DIR);
 
     HeapFree(GetProcessHeap(), 0, out.data);
     HeapFree(GetProcessHeap(), 0, in);

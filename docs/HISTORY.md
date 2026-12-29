@@ -420,3 +420,34 @@ v0.6.0 解决了「一键」，但仍要求机器上先有 TrafficMonitor。用�
 - `--snapshot` 的 8 张图逐张核对（延迟 400+ / 350 / 超时；最大 400+ / 350 / 超时；丢包不遮蔽峰值）；
 - 本机实跑：修复 AppData 配置并重启 TM 后，窗口恢复 300×123，右上「延迟」、右下「最大」；
   把 TM 切回「皮肤11」时叠加层隐藏且日志出现 `hide: unsupported skin ...`。
+
+## v0.7.1 —— v0.7.0 在 AppData 默认配置下暴露的两处观感回归
+
+### 1. 上半截比下半截更实、发黑（透明度）
+
+- **现象**：右上「延迟/最大」两块和柱状图明显比下面的网速/CPU/内存行更“实”，像贴了块不透明黑布。
+- **原因**：TM 主窗是 `WS_EX_LAYERED` + `LWA_ALPHA`，alpha 由设置里的「透明度」决定
+  （AppData 默认 `transparency = 80` → alpha 204，实测 `GetLayeredWindowAttributes` 得 204）。
+  叠加层两层窗口创建时固定 `SetLayeredWindowAttributes(..., 255, LWA_ALPHA)`；
+  v0.6.x 的 exe 目录配置是模板里的 `transparency = 100`（alpha 255）所以看不出来，
+  切到 AppData 默认配置后上下两半的 alpha 不一致。
+- **修法**：`ApplySameAlpha()` 每拍读 `GetLayeredWindowAttributes(g_tmWnd)`，把 `bAlpha` 同步给
+  `g_hwnd` / `g_hwndCell`（值不变不重复调用）；TM 里改透明度，叠加层跟着变。
+
+### 2. 网速数字盖住箭头图标
+
+- **现象**：`↑13.83 KB/s` 首位数字压在皮肤位图的箭头图标上（`↑` 与文字重叠）。
+- **原因**：AppData 默认配置 `speed_short_mode = false` → 网速显示成 `13.83 KB/s`；
+  `skin.xml` 的 `up/down` 格子只有 53 布局单位宽（`x=15..68`，右对齐），
+  长格式文本比格子宽出约 10 单位，向左溢出到 `x≈4` 的箭头图标上。
+  模板 `assets/config-fresh.ini` 本来就是 `speed_short_mode = true`（`3.2 K/s` 放得下）。
+- **修法**：`TMSetup.cpp` 的 `PatchConfigFile` 增加 `speed_short_mode = true`（键存在则改写，
+  缺则补写），与 `skin_selected` / `show_cpu_memory` 同级处理；两份 config 都生效。
+
+### 验证
+
+- `--snapshot` 8 张图不回归（绘制逻辑未动）；
+- 安装器离线 4 用例复跑：`speed_short_mode` 在已存在/缺失两种 AppData 配置下都被置为 `true`，
+  其余键、CRLF、BOM 保持不变；
+- 实机：TM 处于 AppData 模式（`transparency = 80`）时，叠加窗 alpha 由 255 变为 204，与主窗一致；
+  网速栏回到 `K/s` 短格式，箭头不再被压。

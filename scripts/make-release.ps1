@@ -1,5 +1,5 @@
 ﻿# make-release.ps1 —— 生成可上传到 GitHub Release 的产物
-# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.7.0
+# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-release.ps1 -Version v0.7.1
 #       加 -SkipBuild 可跳过编译，直接用 bin\ 现有产物打包
 #
 # 产物（都在 dist\ 下）：
@@ -21,7 +21,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $bin  = Join-Path $root 'bin'
 $dist = Join-Path $root 'dist'
 
-if (-not $Version) { $Version = 'v0.7.0' }
+if (-not $Version) { $Version = 'v0.7.1' }
 
 if (-not $SkipBuild) {
     Write-Host '[1/3] build' -ForegroundColor Cyan
@@ -64,8 +64,9 @@ TMJitter $Version —— TrafficMonitor 延迟柱状图叠加组件
      C:\Program Files\TrafficMonitor（不可写则用 %LOCALAPPDATA%\Programs\TrafficMonitor）；
   2. 写入 7 个组件文件（TMGraph.exe / TMGraph.ini / plugins 下 2 个 /
      skins\皮肤11-抖动 下 3 个）；
-  3. 改 TrafficMonitor 的 config.ini：切到皮肤11-抖动、打开 CPU/内存显示、
-     关掉皮肤自动适配；全新安装时把窗口放到工作区右下角；
+  3. 改 TrafficMonitor 的 config.ini：切到皮肤11-抖动、打开 CPU/内存显示与网速短格式
+     （speed_short_mode，否则 "13.83 KB/s" 会盖住箭头图标）、关掉皮肤自动适配；
+     全新安装时把窗口放到工作区右下角；
      原配置备份为 config.ini.tmjitter.bak；若 TM 设为「保存配置到 AppData 目录」
      （global_cfg.ini 的 portable_mode = false），%APPDATA%\TrafficMonitor\config.ini 同步改写；
   4. 登记开机自启：计划任务「TMJitter Overlay」，登录时以最高权限启动
